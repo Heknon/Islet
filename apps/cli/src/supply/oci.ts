@@ -158,14 +158,15 @@ export interface RegistryOptions {
   credentials?: RegistryCredentials;
   /**
    * Waits before each retry of a GET or HEAD that a registry answered with 429, 502, 503 or 504 (a rate limit or a
-   * busy upstream); a Retry-After of up to a minute replaces the wait. The default retries five times over 31 s.
+   * busy upstream); a Retry-After of up to a minute replaces the wait. The default retries seven times over about two
+   * minutes, since a mirror that fetches from its upstream can be limited per minute (mirror.gcr.io is).
    */
   retryDelaysMs?: readonly number[];
 }
 
 /** Answers worth retrying: rate limits and an upstream that is busy or away. */
 const RETRY_STATUS = new Set([429, 502, 503, 504]);
-const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000, 32000, 64000];
 
 /** A minimal OCI distribution client: anonymous or basic auth, bearer tokens, chunked blob uploads, retried reads. */
 export class Registry {
