@@ -19,9 +19,9 @@ variable "release_name" {
 }
 
 variable "chart" {
-  description = "The chart: a path (deploy/helm/islet), or an OCI reference such as oci://registry.example.com/islet/charts/islet."
+  description = "The chart: an OCI reference such as oci://registry.example.com/islet/charts/islet, or a path. Empty: the chart next to this module (deploy/helm/islet), whose dependency the release builds (helm dependency update)."
   type        = string
-  default     = "../../helm/islet"
+  default     = ""
 }
 
 variable "chart_version" {
@@ -115,6 +115,25 @@ variable "bundled_postgres" {
 
 variable "postgres_password" {
   description = "The bundled Postgres password, stored in the keys Secret this module creates. Hex or URL-safe characters."
+  type        = string
+  default     = ""
+  sensitive   = true
+}
+
+variable "bundled_minio" {
+  description = "Run a single MinIO pod from the chart as the snapshot store (snapshots must stay { store = \"none\" }). No backups. Needs minio_root_user and minio_root_password."
+  type        = bool
+  default     = false
+}
+
+variable "minio_root_user" {
+  description = "The bundled MinIO's root user, stored in the keys Secret this module creates."
+  type        = string
+  default     = "islet"
+}
+
+variable "minio_root_password" {
+  description = "The bundled MinIO's root password (16 or more characters), stored in the keys Secret this module creates."
   type        = string
   default     = ""
   sensitive   = true

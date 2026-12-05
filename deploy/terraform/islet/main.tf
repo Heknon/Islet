@@ -3,6 +3,9 @@
 # own modules and pass their outputs in. docs/operations/kubernetes.md#terraform.
 
 locals {
+  # path.module: a relative default would resolve against the root module's directory, not this one.
+  chart           = var.chart != "" ? var.chart : "${path.module}/../../helm/islet"
+  local_chart     = !startswith(local.chart, "oci://") && var.chart_version == ""
   create_keys     = var.keys_secret == ""
   keys_secret     = local.create_keys ? "${var.release_name}-keys" : var.keys_secret
   create_database = var.database_url != ""
@@ -17,6 +20,7 @@ locals {
     keys               = { existingSecret = local.keys_secret }
     database           = { existingSecret = local.database_secret }
     postgres           = { bundled = { enabled = var.bundled_postgres } }
+    minio              = { bundled = { enabled = var.bundled_minio } }
     auth               = { admins = var.admins, providers = var.auth_providers }
     secretEnv          = var.secret_env
     snapshots          = var.snapshots
@@ -41,6 +45,7 @@ resource "kubernetes_secret_v1" "keys" {
   data = merge(
     { "encryption-key" = var.encryption_key, "gateway-secret" = var.gateway_secret },
     var.bundled_postgres ? { "postgres-password" = var.postgres_password } : {},
+    var.bundled_minio ? { "minio-root-user" = var.minio_root_user, "minio-root-password" = var.minio_root_password } : {},
   )
   depends_on = [kubernetes_namespace_v1.islet]
 
@@ -52,6 +57,10 @@ resource "kubernetes_secret_v1" "keys" {
     precondition {
       condition     = !var.bundled_postgres || length(var.postgres_password) >= 16
       error_message = "bundled_postgres needs postgres_password (16 or more URL-safe characters)."
+    }
+    precondition {
+      condition     = !var.bundled_minio || (length(var.minio_root_password) >= 16 && length(var.minio_root_user) >= 3)
+      error_message = "bundled_minio needs minio_root_password (16 or more characters) and minio_root_user (3 or more)."
     }
   }
 }
@@ -69,10 +78,12 @@ resource "kubernetes_secret_v1" "database" {
 resource "helm_release" "islet" {
   name      = var.release_name
   namespace = var.namespace
-  chart     = var.chart
+  chart     = local.chart
   version   = var.chart_version == "" ? null : var.chart_version
-  wait      = var.wait
-  timeout   = var.timeout
+  # A path chart's islet-kubernetes dependency is a file:// one: build it into charts/, as helm dependency build would.
+  dependency_update = local.local_chart
+  wait              = var.wait
+  timeout           = var.timeout
 
   # With bundled Postgres the chart builds the URL itself; otherwise it reads database_secret.
   values = concat([yamlencode(var.bundled_postgres ? merge(local.values, { database = { existingSecret = "" } }) : local.values)], var.values)

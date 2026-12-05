@@ -236,7 +236,20 @@ module "islet" {
 }
 ```
 
-Given `encryption_key` and `gateway_secret`, the module creates the keys Secret, and the keys are then in the Terraform state; with `keys_secret`, it uses one you made. It makes no cloud resources: create the database, the bucket, DNS and certificates with your own modules and pass their outputs in.
+`source` is the module's directory in a checkout, or a Git address (`git::https://github.com/heknon/islet.git//deploy/terraform/islet?ref=v0.1.0`). By default it installs the chart next to it, `deploy/helm/islet`, and builds that chart's dependency on the way (`helm dependency update`), so a fresh checkout needs no `helm dependency build` first; `chart` and `chart_version` install one from a registry instead. `bundled_postgres` and `bundled_minio` give the [all-in-one install](#all-in-one-install).
+
+It makes no cloud resources: create the database, the bucket, DNS and certificates with your own modules and pass their outputs in.
+
+Terraform keeps every value it writes into a Secret in its state, in plain text. With this module that is:
+
+| Input | In the state as |
+| --- | --- |
+| `encryption_key`, `gateway_secret` | the keys Secret, when the module creates it (no `keys_secret`) |
+| `postgres_password` | the keys Secret, with `bundled_postgres` |
+| `minio_root_user`, `minio_root_password` | the keys Secret, with `bundled_minio` |
+| `database_url` (with its password) | the database Secret, when given |
+
+Keep the state where only the people who may read those keys can, encrypted (an S3 backend with KMS, Terraform Cloud), or keep them out of it: make the Secrets yourself or with external-secrets and pass `keys_secret` and `database_secret`, and the state holds only their names. The chart's values in the state carry no secret, since the chart refuses one in them.
 
 ## The image
 
