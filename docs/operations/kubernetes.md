@@ -237,7 +237,7 @@ module "islet" {
 }
 ```
 
-`source` is the module's directory in a checkout, or a Git address (`git::https://github.com/heknon/islet.git//deploy/terraform/islet?ref=v0.1.0`). By default it installs the chart next to it, `deploy/helm/islet`, and builds that chart's dependency on the way (`helm dependency update`), so a fresh checkout needs no `helm dependency build` first; `chart` and `chart_version` install one from a registry instead. `bundled_postgres` and `bundled_minio` give the [all-in-one install](#all-in-one-install).
+`source` is the module's directory in a checkout as a relative path (`./…` or `../…`; Terraform copies an absolute path's directory alone, without the chart beside it), or a Git address (`git::https://github.com/heknon/islet.git//deploy/terraform/islet?ref=v0.1.0`). By default it installs the chart next to it, `deploy/helm/islet`, and builds that chart's dependency on the way (`helm dependency update`), so a fresh checkout needs no `helm dependency build` first; `chart` and `chart_version` install one from a registry instead. `bundled_postgres` and `bundled_minio` give the [all-in-one install](#all-in-one-install).
 
 It makes no cloud resources: create the database, the bucket, DNS and certificates with your own modules and pass their outputs in.
 
@@ -274,4 +274,4 @@ The pod runs with a read-only root file system, all capabilities dropped and the
 
 ## What is verified
 
-`test/kubernetes.e2e.test.ts` runs the chart on k3s: with the bundled Postgres and with an external one, two replicas each, sign-in through an OpenID Connect provider, a real `islet agent` creating, shelling into, pausing and deleting an environment, the in-cluster provider, a replica killed under an open shell, rolling updates under load, and an air-gapped install from a registry filled by `islet airgap import`. `deploy/helm/islet/chart.test.ts` renders the chart and checks it against the Kubernetes schemas; `deploy/terraform/islet/module.test.ts` plans the module against a cluster.
+`test/kubernetes.e2e.test.ts` runs the chart on k3s: with the bundled Postgres and with an external one, two replicas each, sign-in through an OpenID Connect provider, a real `islet agent` creating, shelling into, pausing and deleting an environment, the in-cluster provider, a replica killed under an open shell, rolling updates under load, and an air-gapped install from a registry filled by `islet airgap import`. `deploy/helm/islet/chart.test.ts` renders the chart and checks it against the Kubernetes schemas; `deploy/terraform/islet/module.test.ts` plans the module against a cluster, then applies it from a copy laid out as a fresh checkout (the bundled Postgres and MinIO and the in-cluster provider) and destroys it.

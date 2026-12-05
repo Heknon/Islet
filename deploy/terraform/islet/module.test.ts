@@ -1,7 +1,7 @@
 import { spawnSync } from "node:child_process";
-import { cpSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { cpSync, existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join, relative, resolve } from "node:path";
 import { afterAll, describe, expect, it } from "bun:test";
 
 /**
@@ -118,8 +118,12 @@ run("the islet Terraform module", () => {
   image_tag           = ${JSON.stringify(tag)}
   timeout             = 600
   values              = [yamlencode({ image = { pullPolicy = "IfNotPresent" }, podDisruptionBudget = { enabled = false }, postgres = { bundled = { storage = "1Gi" } }, minio = { bundled = { storage = "1Gi" } } })]`,
-        { source: join(copy, "deploy/terraform/islet"), chart: false, namespace: ns },
+        { source: "", chart: false, namespace: ns },
       );
+      // A relative source, as the docs give it: Terraform uses that directory in place (an absolute one it copies
+      // alone into .terraform/modules, without the chart beside it).
+      const main = join(dir, "main.tf");
+      writeFileSync(main, readFileSync(main, "utf8").replace('source      = ""', `source      = ${JSON.stringify(relative(dir, join(copy, "deploy/terraform/islet")))}`));
       const kubectl = (...args: string[]) => spawnSync("kubectl", args, { encoding: "utf8", env: { ...process.env, KUBECONFIG } });
       try {
         expect(tf(dir, "init").status).toBe(0);
