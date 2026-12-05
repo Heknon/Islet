@@ -15,14 +15,20 @@ import { unusedPort } from "../packages/core/src/test-ports.ts";
  * - installed with the bundled Postgres and with an external one, two replicas each: people sign in through an
  *   OpenID Connect provider (the fake one, on the node's address), and a real `islet agent` on this host, enrolled
  *   against the release, creates, shells into, pauses and deletes a Docker environment;
- * - the in-cluster Kubernetes provider (broker custody): an environment in the release's namespace, a shell through
- *   the control plane's own gateway, and one replica killed under that shell: the CLI reconnects through the other;
+ * - the in-cluster Kubernetes provider (broker custody), with metrics on: an environment in a namespace of its own,
+ *   where alone the release's service account has rights (kubectl auth can-i), a shell through the control plane's
+ *   own gateway, one replica killed under that shell and one drained gracefully: the CLI reconnects through the other;
  * - rolling updates under steady requests, counting every 5xx and every failed connection: a restart with the drain
  *   off (shutdownGraceSeconds 0, no preStop), then an upgrade with it on to an image that carries one more
  *   migration, which must be applied exactly once;
+ * - the all-in-one example (examples/all-in-one.yaml) as the docs install it, one Secret and one helm install: the
+ *   bundled Postgres and MinIO and the in-cluster provider; sign-in with the admin token, an environment, a snapshot
+ *   to MinIO, a restore from it, delete;
  * - the air gap: release:manifest pushes this build's image and chart to a registry standing in for the public one,
+ *   with the environment bundle image pushed beside them and the bundled services' images pinned from the chart;
  *   `islet airgap mirror` fetches them over the registry API, `islet airgap import` pushes them into a second
- *   registry (no Docker), and the chart installs from there with the image pinned by digest.
+ *   registry (no Docker), and the all-in-one install runs from there, every image pinned by digest, the in-cluster
+ *   provider's environments included.
  *
  * Opt-in; it needs k3s (or another single-node cluster whose node can reach this host at ISLET_CHART_E2E_HOST),
  * helm, Docker and the image from `bun run build:image`:
@@ -43,9 +49,16 @@ const enabled = !!KUBECONFIG && !!IMAGE_TAR && existsSync(IMAGE_TAR);
 
 const HEX = randomBytes(3).toString("hex");
 const NS = `islet-chart-e2e-${HEX}`;
+/** Where the "islet" release's environments run, and the namespace the all-in-one installs go in. */
+const ENV_NS = `${NS}-envs`;
+const AIO_NS = `${NS}-aio`;
+const AIO = `aio-${HEX}`;
+const GAP = `gap-${HEX}`;
+const EXAMPLE = join(ROOT, "deploy/helm/islet/examples/all-in-one.yaml");
 const PREFIX = `islet-chart-e2e-${HEX}`;
 const PG = `${PREFIX}-pg`;
 const REGISTRIES = [`${PREFIX}-public`, `${PREFIX}-airgap`];
+const ADMIN_TOKEN = `islet-e2e-admin-${randomBytes(16).toString("hex")}`;
 const VERSION = "0.1.0";
 const NEXT = `0.1.1-e2e-${HEX}`;
 const BUNDLE_TAG = `islet-bundle:chart-e2e-${HEX}`;
@@ -74,6 +87,7 @@ const imported: string[] = [];
 let pgUrl = "";
 let nodePort = 0;
 let gatewayNodePort = 0;
+let aioPorts: [number, number] = [0, 0];
 
 class GiveUp extends Error {}
 async function until<T>(what: string, check: () => Promise<T | undefined> | T | undefined, ms = 180_000): Promise<T> {
@@ -90,6 +104,7 @@ async function until<T>(what: string, check: () => Promise<T | undefined> | T | 
 }
 
 const base = () => `http://${HOST}:${nodePort}`;
+const aioBase = () => `http://${HOST}:${aioPorts[0]}`;
 
 /** A node port nothing in the cluster uses yet. */
 function freeNodePorts(n: number): number[] {
@@ -130,8 +145,52 @@ function helm(action: "install" | "upgrade", release: string, chart: string, val
   return sh(HELM, [action, release, chart, "-n", NS, "-f", file, "--wait", "--timeout", "10m", ...more]);
 }
 
-function rolledOut(release: string) {
-  return must("kubectl", ["-n", NS, "rollout", "status", `deployment/${release === "islet" ? "islet" : `${release}-islet`}`, "--timeout=600s"]);
+function rolledOut(release: string, ns = NS) {
+  return must("kubectl", ["-n", ns, "rollout", "status", `deployment/${release === "islet" ? "islet" : `${release}-islet`}`, "--timeout=600s"]);
+}
+
+/**
+ * An install from examples/all-in-one.yaml, as the docs give it, with what this cluster needs on top: node ports,
+ * this build's image, smaller requests and volumes, the bundle image.
+ */
+function allInOne(release: string, overrides: Record<string, unknown>, chart = join(ROOT, "deploy/helm/islet"), ...more: string[]) {
+  const file = join(dir, `${release}-${Date.now()}.json`);
+  writeFileSync(
+    file,
+    JSON.stringify({
+      publicUrl: aioBase(),
+      gatewayUrl: `ws://127.0.0.1:${aioPorts[1]}`,
+      trustedProxyHops: 0,
+      image: { repository: "ghcr.io/heknon/islet", tag: VERSION, pullPolicy: "IfNotPresent" },
+      service: { type: "NodePort", nodePort: aioPorts[0], gatewayNodePort: aioPorts[1] },
+      exchangeRates: { source: "none" },
+      resources: { requests: { cpu: "50m", memory: "128Mi" }, limits: { memory: "768Mi" } },
+      postgres: { bundled: { enabled: true, storage: "1Gi" } },
+      minio: { bundled: { enabled: true, storage: "1Gi" } },
+      kubernetesProvider: { enabled: true, bundleImage: BUNDLE_TAG, brokerEgress: [{ cidr: POD_CIDR, ports: [8080, 8081] }] },
+      ...overrides,
+    }),
+  );
+  return sh(HELM, ["install", release, chart, "-n", AIO_NS, "-f", EXAMPLE, "-f", file, "--wait", "--timeout", "15m", ...more]);
+}
+
+/** The /metrics a control-plane pod serves on its metrics port, through kubectl port-forward. */
+async function podMetrics(pod: string): Promise<string> {
+  const forward = spawn("kubectl", ["-n", NS, "port-forward", `pod/${pod}`, ":9464"], { env, stdio: ["ignore", "pipe", "pipe"] });
+  try {
+    const port = await new Promise<number>((done, fail) => {
+      let out = "";
+      forward.stdout!.on("data", (b: Buffer) => {
+        out += b;
+        const m = /127\.0\.0\.1:(\d+)/.exec(out);
+        if (m) done(Number(m[1]));
+      });
+      forward.once("exit", () => fail(new Error(`kubectl port-forward exited: ${out}`)));
+    });
+    return await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+  } finally {
+    forward.kill();
+  }
 }
 
 const cookieOf = (response: Response, match: RegExp) => {
@@ -165,15 +224,15 @@ async function signIn(): Promise<string> {
   return ((await made.json()) as { token: string }).token;
 }
 
-function cliFor(token: string, name: string) {
+function cliFor(token: string, name: string, url = base()) {
   const config = join(dir, `cli-${name}.json`);
   const run = (...args: string[]) => {
     const r = spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: "utf8", env: { ...env, ISLET_CONFIG: config }, timeout: 10 * 60_000 });
     return { code: r.status ?? -1, out: r.stdout, err: r.stderr };
   };
-  expect(run("login", base(), "--token", token).code).toBe(0);
+  expect(run("login", url, "--token", token).code).toBe(0);
   const api = async <T = Record<string, unknown>>(method: string, path: string, body?: unknown) => {
-    const response = await fetch(`${base()}${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
+    const response = await fetch(`${url}${path}`, { method, headers: { authorization: `Bearer ${token}`, ...(body === undefined ? {} : { "content-type": "application/json" }) }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) });
     const text = await response.text();
     let parsed: unknown = text;
     try {
@@ -236,8 +295,8 @@ async function startAgent(api: ReturnType<typeof cliFor>["api"], name: string): 
 
 type Env = { envId: string; name: string; state: string; provider: string };
 
-async function createReady(api: ReturnType<typeof cliFor>["api"], name: string, provider: string) {
-  const spec = { image: ENV_IMAGE };
+async function createReady(api: ReturnType<typeof cliFor>["api"], name: string, provider: string, extra: Record<string, unknown> = {}) {
+  const spec = { image: ENV_IMAGE, ...extra };
   let created = await api<Env & { pending?: { requestId?: string } }>("POST", "/v1/environments", { name, provider, spec, runtimes: ["control"] });
   while (created.status === 202 && created.body.pending) {
     await Bun.sleep(3000);
@@ -329,6 +388,13 @@ function buildNextImage(): string {
 }
 
 describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
+  /** The "islet" release: an external Postgres, the in-cluster provider with its own namespace, metrics on. */
+  const isletValues = {
+    database: { existingSecret: "islet-db" },
+    kubernetesProvider: { enabled: true, bundleImage: BUNDLE_TAG, brokerEgress: [{ cidr: POD_CIDR, ports: [8080, 8081] }] },
+    kubernetes: { namespace: { name: ENV_NS } },
+    metrics: { enabled: true },
+  };
   let token = "";
   let cli: ReturnType<typeof cliFor>;
   const measured: Record<string, unknown> = {};
@@ -338,12 +404,25 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     // The islet-kubernetes dependency, packed from this checkout (charts/ is not committed).
     must(HELM, ["dependency", "build", join(ROOT, "deploy/helm/islet")]);
     must("kubectl", ["create", "namespace", NS]);
-    [nodePort, gatewayNodePort] = freeNodePorts(2) as [number, number];
+    const ports = freeNodePorts(4);
+    [nodePort, gatewayNodePort] = ports as [number, number];
+    aioPorts = [ports[2]!, ports[3]!];
     importImage(IMAGE_TAR!, `ghcr.io/heknon/islet:${VERSION}`);
     idp = await startFakeIdp({ ...OIDC, person: PERSON, host: HOST });
     const keys = ["--from-literal=encryption-key=" + randomBytes(32).toString("base64"), "--from-literal=gateway-secret=" + randomBytes(32).toString("hex"), "--from-literal=postgres-password=" + randomBytes(16).toString("hex")];
     must("kubectl", ["-n", NS, "create", "secret", "generic", "islet-keys", ...keys]);
     must("kubectl", ["-n", NS, "create", "secret", "generic", "islet-oidc", `--from-literal=client-secret=${OIDC.clientSecret}`]);
+    // The all-in-one install's one Secret, with the keys docs/operations/kubernetes.md#all-in-one-install lists.
+    must("kubectl", ["create", "namespace", AIO_NS]);
+    const aioKeys = {
+      "encryption-key": randomBytes(32).toString("base64"),
+      "gateway-secret": randomBytes(32).toString("hex"),
+      "postgres-password": randomBytes(24).toString("hex"),
+      "minio-root-user": "islet",
+      "minio-root-password": randomBytes(24).toString("hex"),
+      "admin-tokens": JSON.stringify({ [ADMIN_TOKEN]: { user: "admin", admin: true } }),
+    };
+    must("kubectl", ["-n", AIO_NS, "create", "secret", "generic", "islet-keys", ...Object.entries(aioKeys).map(([k, v]) => `--from-literal=${k}=${v}`)]);
     bundleDir = (await buildBundle({ agents: [], t3: false, python: false, forgeClis: false, outDir: join(dir, "bundle") })).root;
   }, 15 * 60_000);
 
@@ -354,17 +433,19 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
       console.log(`kept: namespace ${NS}, ${dir}`);
       return;
     }
-    for (const release of ["bundled", "islet", "airgap"]) sh(HELM, ["uninstall", release, "-n", NS, "--wait", "--timeout", "5m"]);
-    sh("kubectl", ["delete", "namespace", NS, "--wait=true", "--timeout=300s"]);
+    for (const release of ["bundled", "islet"]) sh(HELM, ["uninstall", release, "-n", NS, "--wait", "--timeout", "5m"]);
+    for (const release of [AIO, GAP]) sh(HELM, ["uninstall", release, "-n", AIO_NS, "--wait", "--timeout", "5m"]);
+    sh("kubectl", ["delete", "namespace", NS, AIO_NS, ENV_NS, `${AIO}-environments`, `${GAP}-environments`, "--ignore-not-found", "--wait=true", "--timeout=300s"]);
     // The islet-kubernetes chart's ClusterRole and binding are cluster-scoped and named after the namespace.
     for (const kind of ["clusterrolebinding", "clusterrole"]) {
-      const names = sh("kubectl", ["get", kind, "-o", "name"]).out.split("\n").filter((n) => n.includes(NS));
+      const names = sh("kubectl", ["get", kind, "-o", "name"]).out.split("\n").filter((n) => [NS, AIO, GAP].some((ours) => n.includes(ours)));
       if (names.length) sh("kubectl", ["delete", ...names]);
     }
     const ours = docker("ps", "-a", "--format", "{{.Names}}").out.split("\n").filter((n) => n.startsWith(PREFIX));
     if (ours.length) docker("rm", "-fv", ...ours);
     for (const image of imported) sh("k3s", ["ctr", "-n", "k8s.io", "images", "rm", image]);
     docker("rmi", BUNDLE_TAG);
+    docker("rm", "-fv", ...REGISTRIES);
     rmSync(dir, { recursive: true, force: true });
   }, 10 * 60_000);
 
@@ -406,11 +487,25 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     must("docker", ["save", "-o", saved, BUNDLE_TAG]);
     importImage(saved, `docker.io/library/${BUNDLE_TAG}`);
     rmSync(saved);
-    docker("rmi", BUNDLE_TAG);
+    // Docker keeps BUNDLE_TAG for the air gap's release, which pushes it to a registry.
     rmSync(join(dir, "bundle-image"), { recursive: true, force: true });
 
-    const installed = helm("install", "islet", join(ROOT, "deploy/helm/islet"), values({ database: { existingSecret: "islet-db" }, kubernetesProvider: { enabled: true, bundleImage: BUNDLE_TAG, brokerEgress: [{ cidr: POD_CIDR, ports: [8080, 8081] }] } }));
+    const installed = helm("install", "islet", join(ROOT, "deploy/helm/islet"), values(isletValues));
     expect(installed.code, installed.err).toBe(0);
+    // One process serves the API, the gateway and one metrics listener with both's metrics (metrics.enabled); the
+    // replica is ready only with its gateway listening.
+    const ready = (await (await fetch(`${base()}/readyz`)).json()) as { checks: Record<string, string> };
+    expect(ready.checks.gateway).toBe("ok");
+    const pod = kubectl("get", "pods", "-l", "app.kubernetes.io/instance=islet,app.kubernetes.io/component=control-plane", "-o", "jsonpath={.items[0].metadata.name}").out;
+    const metrics = await podMetrics(pod);
+    expect(metrics).toContain("islet_http_request_duration_seconds");
+    expect(metrics).toContain("islet_gateway_");
+    // The release's service account has the provider's rights in the environments' namespace and none in its own,
+    // where its Secrets are.
+    const account = `system:serviceaccount:${NS}:${kubectl("get", "deployment", "islet", "-o", "jsonpath={.spec.template.spec.serviceAccountName}").out}`;
+    const can = (verb: string, resource: string, ns: string) => sh("kubectl", ["auth", "can-i", verb, resource, "-n", ns, "--as", account]).out.trim();
+    expect([can("create", "pods", ENV_NS), can("delete", "pods", ENV_NS), can("create", "pods/exec", ENV_NS)]).toEqual(["yes", "yes", "yes"]);
+    expect([can("create", "pods", NS), can("get", "secrets", NS), can("list", "secrets", NS), can("create", "pods/exec", NS)]).toEqual(["no", "no", "no", "no"]);
     token = await signIn();
     cli = cliFor(token, "islet");
     await startAgent(cli.api, "islet");
@@ -423,8 +518,8 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     const ran = cli.run("run", "k1", "--", "sh", "-c", "echo in-cluster $(cat /etc/hostname)");
     expect(ran.code, ran.err).toBe(0);
     expect(ran.out).toStartWith("in-cluster ");
-    // It ran in a pod of the release's namespace: the pod's name is its hostname.
-    expect(kubectl("get", "pods", "-o", "name").out).toContain(`pod/${ran.out.trim().slice("in-cluster ".length)}`);
+    // It ran in a pod of the environments' namespace: the pod's name is its hostname.
+    expect(sh("kubectl", ["-n", ENV_NS, "get", "pods", "-o", "name"]).out).toContain(`pod/${ran.out.trim().slice("in-cluster ".length)}`);
   }, 30 * 60_000);
 
   it("keeps a shell through the control plane's gateway when the replica carrying it is killed", async () => {
@@ -456,9 +551,37 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     rolledOut("islet");
   }, 10 * 60_000);
 
+  it("keeps a shell through the control plane's gateway when the replica carrying it drains gracefully", async () => {
+    const t = terminal(cli.config, ["shell", "k1"]);
+    await t.until(/[$#] $/, "the prompt", 60_000);
+    t.pty.write("echo pid=$$\r");
+    await t.until(/pid=\d+/, "the shell's pid");
+    const pid = /pid=(\d+)/.exec(t.seen())![1];
+    const podNames = () => kubectl("get", "pods", "-l", "app.kubernetes.io/instance=islet,app.kubernetes.io/component=control-plane", "--field-selector=status.phase=Running", "-o", "jsonpath={.items[*].metadata.name}").out.split(/\s+/).filter(Boolean);
+    const first = podNames();
+    expect(first).toHaveLength(2);
+    // A plain delete: preStop, then SIGTERM, whose drain closes the gateway's tunnels so shells move at once.
+    let drained = 0;
+    for (const pod of first) {
+      expect(kubectl("delete", "pod", pod, "--wait=false").code).toBe(0);
+      drained++;
+      const noticed = await t.until(/connection lost; reconnecting/, "the CLI noticing", 45_000).then(() => true, () => false);
+      if (noticed) break;
+      await until("the replacement replica to be ready", () => (rolledOut("islet") ? true : undefined), 300_000);
+    }
+    await t.until(/reconnected to k1/, "the reconnect", 120_000);
+    t.pty.write("echo pid=$$\r");
+    await t.until(new RegExp(`pid=${pid}[\\s\\S]*pid=${pid}`), "the same shell");
+    t.pty.write("exit\r");
+    expect(await t.proc.exited).toBe(0);
+    t.pty.close();
+    measured.drainedReplicas = drained;
+    rolledOut("islet");
+  }, 10 * 60_000);
+
   it("rolls replicas under steady requests: counts with the drain off, then an upgrade with it on that applies a migration once", async () => {
     const chart = join(ROOT, "deploy/helm/islet");
-    const vals = (extra: Record<string, unknown>) => values({ database: { existingSecret: "islet-db" }, kubernetesProvider: { enabled: true, bundleImage: BUNDLE_TAG, brokerEgress: [{ cidr: POD_CIDR, ports: [8080, 8081] }] }, ...extra });
+    const vals = (extra: Record<string, unknown>) => values({ ...isletValues, ...extra });
     // Drain off: the replica stops at SIGTERM, cutting what it holds, and nothing waits for endpoints to update.
     expect(helm("upgrade", "islet", chart, vals({ shutdownGraceSeconds: 0, preStopSleepSeconds: 0 })).code).toBe(0);
     rolledOut("islet");
@@ -505,7 +628,43 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     await until("k1 to be gone", async () => ((await cli.api("GET", "/v1/environments/k1")).status === 404 ? true : undefined), 300_000);
   }, 40 * 60_000);
 
-  it("installs from a registry inside an air gap: release:manifest, airgap mirror and import without Docker, then helm from there", async () => {
+  /** Sign in with the all-in-one Secret's admin token; an environment on the cluster provider; snapshot, restore, delete. */
+  async function allInOneLifecycle(name: string) {
+    const admin = cliFor(ADMIN_TOKEN, name, aioBase());
+    const me = await admin.api<{ user: { id: string; admin?: boolean } }>("GET", "/v1/me");
+    expect(me.status, JSON.stringify(me.body)).toBe(200);
+    await createReady(admin.api, name, "cluster", { customizations: { islet: { state: ["~/notes"] } } });
+    const write = (text: string) => admin.run("run", name, "--", "sh", "-c", `echo ${text} > ~/notes`);
+    const notes = () => admin.run("run", name, "--", "sh", "-c", "cat ~/notes");
+    expect(write("kept-$((6*7))").code).toBe(0);
+    const saved = admin.run("snapshot", "save", name, "first", "--json");
+    expect(saved.code, saved.err).toBe(0);
+    const snapshot = JSON.parse(saved.out) as { id: string; size: number; store?: string; kind: string };
+    expect(snapshot.kind).toBe("light");
+    expect(snapshot.size).toBeGreaterThan(0);
+    expect(write("changed").code).toBe(0);
+    expect(notes().out.trim()).toBe("changed");
+    const restored = admin.run("snapshot", "restore", name, "first", "--yes");
+    expect(restored.code, restored.err).toBe(0);
+    expect(notes().out.trim()).toBe("kept-42");
+    expect((await admin.api("DELETE", `/v1/environments/${name}`)).status).toBeLessThan(300);
+    await until(`${name} to be gone`, async () => ((await admin.api("GET", `/v1/environments/${name}`)).status === 404 ? true : undefined), 300_000);
+    return snapshot;
+  }
+
+  it("installs the all-in-one example with one Secret: admin sign-in, an environment in the cluster, a snapshot to the bundled MinIO, restore, delete", async () => {
+    const installed = allInOne(AIO, {});
+    expect(installed.code, installed.err).toBe(0);
+    rolledOut(AIO, AIO_NS);
+    const snapshot = await allInOneLifecycle("a1");
+    // The archive is in the bundled MinIO's bucket, on its volume.
+    const objects = sh("kubectl", ["-n", AIO_NS, "exec", `${AIO}-islet-minio-0`, "--", "find", "/bitnami/minio/data/islet-snapshots", "-type", "f"]).out;
+    expect(objects, `snapshot ${snapshot.id}`).toContain(snapshot.id);
+    expect(sh(HELM, ["uninstall", AIO, "-n", AIO_NS, "--wait"]).code).toBe(0);
+    await until("the all-in-one release's pods to go", () => (sh("kubectl", ["-n", AIO_NS, "get", "pods", "-l", `app.kubernetes.io/instance=${AIO}`, "-o", "name"]).out.trim() === "" ? true : undefined));
+  }, 30 * 60_000);
+
+  it("installs the all-in-one example inside an air gap: release:manifest, airgap mirror and import without Docker, every image from there by digest", async () => {
     // Two registries: one stands in for the public one, one is inside the gap.
     const ports: number[] = [];
     for (const name of REGISTRIES) {
@@ -516,35 +675,71 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     const [publicPort, gapPort] = ports as [number, number];
     for (const port of ports) await until(`registry ${port}`, async () => ((await fetch(`http://127.0.0.1:${port}/v2/`)).ok ? true : undefined), 60_000);
 
-    // The release, as CI would publish it: image and chart pushed, binaries next to the manifest.
+    // The release, as CI would publish it: the bundle image pushed first, then the image and chart, binaries next to
+    // the manifest. The bundled Postgres and MinIO come from their public registry, as the chart pins them.
+    const bundleRef = `localhost:${publicPort}/heknon/islet-bundle:${VERSION}`;
+    must("docker", ["tag", BUNDLE_TAG, bundleRef]);
+    must("docker", ["push", "-q", bundleRef]);
+    docker("rmi", bundleRef);
     const release = join(dir, "release");
-    const made = sh(process.execPath, [join(ROOT, "deploy/release/manifest.ts"), "--registry", `localhost:${publicPort}/heknon`, "--files-base", `file://${join(ROOT, "deploy/image/dist/bin")}`, "--base", join(dir, "no-third-party.yaml"), "--out", release, "--push", "--plain-http"]);
+    const made = sh(process.execPath, [join(ROOT, "deploy/release/manifest.ts"), "--registry", `localhost:${publicPort}/heknon`, "--bundle-image", bundleRef, "--files-base", `file://${join(ROOT, "deploy/image/dist/bin")}`, "--base", join(dir, "no-third-party.yaml"), "--out", release, "--push", "--plain-http"]);
     expect(made.code, made.err).toBe(0);
     const manifest = join(release, "islet-release.yaml");
+    const artifacts = (Bun.YAML.parse(readFileSync(manifest, "utf8")) as { artifacts: { name: string; ref: string; digest: string }[] }).artifacts;
+    const pinned = (name: string) => artifacts.find((a) => a.name === name)!;
+    for (const name of ["islet/islet", "islet/islet-bundle", "islet/postgres", "islet/minio"]) expect(pinned(name).ref).toEndWith(`@${pinned(name).digest}`);
 
     // The connected side: no Docker on PATH for mirror or import.
     const tools = join(dir, "no-docker-bin");
     mkdirSync(tools, { recursive: true });
     for (const tool of ["tar", "gzip", "sh"]) symlinkSync(Bun.which(tool)!, join(tools, tool));
     const noDocker = { ...env, PATH: tools };
-    const islet = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: "utf8", env: noDocker, timeout: 15 * 60_000 });
+    const islet = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: "utf8", env: noDocker, timeout: 30 * 60_000 });
     const bundle = join(dir, "airgap.tar");
     const mirrored = islet("airgap", "mirror", manifest, "--out", bundle, "--plain-http");
     expect(mirrored.status, mirrored.stderr).toBe(0);
+    // The public registry is gone from here on: only the gap's has anything.
+    docker("rm", "-fv", REGISTRIES[0]!);
     // Inside the gap.
     const importedOut = islet("airgap", "import", bundle, "--registry", `localhost:${gapPort}/mirror`, "--manifest", manifest, "--out", join(dir, "files"), "--plain-http", "--json");
     expect(importedOut.status, importedOut.stderr).toBe(0);
+    rmSync(bundle);
     expect(existsSync(join(dir, "files", "islet-linux-x64"))).toBe(true);
-    const artifacts = Bun.YAML.parse(readFileSync(manifest, "utf8")) as { artifacts: { name: string; digest: string }[] };
-    const digest = artifacts.artifacts.find((a) => a.name === "islet/islet")!.digest;
 
-    // The cluster pulls the image from the registry inside the gap, by digest; Helm takes the chart from it.
-    const pulled = helm("install", "airgap", `oci://localhost:${gapPort}/mirror/islet/charts/islet`, values({ replicaCount: 1, image: { repository: `localhost:${gapPort}/mirror/islet/islet`, digest, pullPolicy: "Always" }, database: { existingSecret: "islet-db" }, instanceName: "airgap", service: { type: "ClusterIP" }, podDisruptionBudget: { enabled: false } }), "--version", VERSION, "--plain-http");
-    expect(pulled.code, pulled.err).toBe(0);
-    const image = kubectl("get", "pods", "-l", "app.kubernetes.io/instance=airgap", "-o", "jsonpath={.items[0].status.containerStatuses[0].imageID}").out;
-    expect(image).toContain(digest);
-    expect(sh(HELM, ["uninstall", "airgap", "-n", NS, "--wait"]).code).toBe(0);
-    docker("rm", "-fv", ...REGISTRIES);
-    sh("k3s", ["ctr", "-n", "k8s.io", "images", "rm", `localhost:${gapPort}/mirror/islet/islet@${digest}`]);
-  }, 30 * 60_000);
+    // The all-in-one install from the gap's registry: Helm takes the chart from it, the cluster every image, by digest.
+    const inside = (name: string) => `localhost:${gapPort}/mirror/${name}`;
+    const tagged = (name: string) => `${inside(name)}:${pinned(name).ref.split("@")[0]!.split(":").pop()}@${pinned(name).digest}`;
+    const installed = allInOne(
+      GAP,
+      {
+        instanceName: "airgap",
+        image: { repository: inside("islet/islet"), digest: pinned("islet/islet").digest, pullPolicy: "Always" },
+        postgres: { bundled: { enabled: true, storage: "1Gi", image: tagged("islet/postgres") } },
+        minio: { bundled: { enabled: true, storage: "1Gi", image: tagged("islet/minio") } },
+        kubernetesProvider: { enabled: true, bundleImage: tagged("islet/islet-bundle"), brokerEgress: [{ cidr: POD_CIDR, ports: [8080, 8081] }] },
+      },
+      `oci://${inside("islet/charts/islet")}`,
+      "--version",
+      VERSION,
+      "--plain-http",
+    );
+    expect(installed.code, installed.err).toBe(0);
+    rolledOut(GAP, AIO_NS);
+    const imageIds = (selector: string, ns = AIO_NS) => sh("kubectl", ["-n", ns, "get", "pods", "-l", selector, "-o", "jsonpath={.items[*].status.containerStatuses[*].imageID} {.items[*].status.initContainerStatuses[*].imageID}"]).out;
+    expect(imageIds(`app.kubernetes.io/instance=${GAP},app.kubernetes.io/component=control-plane`)).toContain(pinned("islet/islet").digest);
+    expect(sh("kubectl", ["-n", AIO_NS, "get", "pods", "-l", `app.kubernetes.io/instance=${GAP}`, "-o", "jsonpath={.items[*].spec.containers[*].image}"]).out.split(/\s+/).every((i) => i.startsWith(`localhost:${gapPort}/mirror/`))).toBe(true);
+    expect(imageIds(`app.kubernetes.io/instance=${GAP}`)).toContain(pinned("islet/postgres").digest);
+    expect(imageIds(`app.kubernetes.io/instance=${GAP}`)).toContain(pinned("islet/minio").digest);
+    // An environment on the in-cluster provider mounts the bundle image from the gap's registry, and its snapshot
+    // goes to the MinIO from there.
+    const envPod = until("the environment's pod", () => {
+      const images = sh("kubectl", ["-n", `${GAP}-environments`, "get", "pods", "-o", "jsonpath={..image}"]).out;
+      return images.includes(inside("islet/islet-bundle")) ? images : undefined;
+    }, 8 * 60_000);
+    await allInOneLifecycle("g1");
+    expect(await envPod).toContain(`${inside("islet/islet-bundle")}:${VERSION}@${pinned("islet/islet-bundle").digest}`);
+    expect(sh(HELM, ["uninstall", GAP, "-n", AIO_NS, "--wait"]).code).toBe(0);
+    docker("rm", "-fv", REGISTRIES[1]!);
+    for (const name of ["islet/islet", "islet/islet-bundle", "islet/postgres", "islet/minio"]) sh("k3s", ["ctr", "-n", "k8s.io", "images", "rm", tagged(name), `${inside(name)}@${pinned(name).digest}`]);
+  }, 60 * 60_000);
 });
