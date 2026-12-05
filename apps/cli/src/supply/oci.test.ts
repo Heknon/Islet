@@ -162,3 +162,32 @@ describe("a registry that wants credentials none were found for", () => {
     }
   });
 });
+
+describe("a registry that rate-limits", () => {
+  it("is asked again after a 429 or 503, honouring Retry-After, and a lasting limit still fails", async () => {
+    const answers: number[] = [];
+    let limited = 2;
+    const busy: ReturnType<typeof Bun.serve> = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      fetch(req): Response {
+        const url = new URL(req.url);
+        const status = url.pathname.startsWith("/v2/always/") ? 429 : limited-- > 0 ? (limited === 1 ? 429 : 503) : 200;
+        answers.push(status);
+        if (status !== 200) return new Response("{\"errors\":[{\"code\":\"TOOMANYREQUESTS\"}]}", { status, headers: status === 429 ? { "retry-after": "0" } : {} });
+        return new Response("blob");
+      },
+    });
+    try {
+      const registry = new Registry(`127.0.0.1:${busy.port}`, { retryDelaysMs: [10, 10, 10] });
+      expect(new TextDecoder().decode(await registry.getBlob("islet/islet", MANIFEST_DIGEST))).toBe("blob");
+      expect(answers).toEqual([429, 503, 200]);
+      answers.length = 0;
+      const lasting = await registry.getBlob("always/islet", MANIFEST_DIGEST).catch((e: Error) => e.message);
+      expect(lasting).toContain("HTTP 429");
+      expect(answers).toEqual([429, 429, 429, 429]);
+    } finally {
+      busy.stop(true);
+    }
+  });
+});

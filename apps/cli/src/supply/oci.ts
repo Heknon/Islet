@@ -156,20 +156,31 @@ export interface RegistryOptions {
   plainHttp?: boolean;
   /** Basic credentials, for a registry that asks for them and for a bearer token service; anonymous without. */
   credentials?: RegistryCredentials;
+  /**
+   * Waits before each retry of a GET or HEAD that a registry answered with 429, 502, 503 or 504 (a rate limit or a
+   * busy upstream); a Retry-After of up to a minute replaces the wait. The default retries five times over 31 s.
+   */
+  retryDelaysMs?: readonly number[];
 }
 
-/** A minimal OCI distribution client: anonymous or basic auth, bearer tokens, monolithic blob uploads. */
+/** Answers worth retrying: rate limits and an upstream that is busy or away. */
+const RETRY_STATUS = new Set([429, 502, 503, 504]);
+const RETRY_DELAYS_MS = [1000, 2000, 4000, 8000, 16000];
+
+/** A minimal OCI distribution client: anonymous or basic auth, bearer tokens, chunked blob uploads, retried reads. */
 export class Registry {
   readonly host: string;
   private readonly base: string;
   private readonly tokens = new Map<string, string>();
   private readonly credentials: RegistryCredentials | undefined;
   private basic = false;
+  private readonly retryDelaysMs: readonly number[];
 
   constructor(host: string, options: RegistryOptions = {}) {
     this.host = host;
     this.base = `${options.plainHttp || LOCAL.test(host) ? "http" : "https"}://${host}`;
     this.credentials = options.credentials;
+    this.retryDelaysMs = options.retryDelaysMs ?? RETRY_DELAYS_MS;
   }
 
   private basicHeader(): string | undefined {
@@ -178,7 +189,7 @@ export class Registry {
 
   private async request(repo: string, push: boolean, path: string, init: RequestInit = {}): Promise<Response> {
     const scope = `repository:${repo}:${push ? "pull,push" : "pull"}`;
-    const send = () => {
+    const once = () => {
       const token = this.tokens.get(scope);
       const headers = new Headers(init.headers);
       if (token) headers.set("authorization", `Bearer ${token}`);
@@ -186,6 +197,19 @@ export class Registry {
       return fetch(path.startsWith("http") ? path : `${this.base}${path}`, { ...init, headers, redirect: "follow" }).catch((error: unknown) => {
         throw new IsletError("backend_unavailable", `cannot reach registry ${this.host}: ${error instanceof Error ? (error.cause instanceof Error ? error.cause.message : error.message) : String(error)}`);
       });
+    };
+    // Only reads are retried: their requests carry no body that a first attempt has used up.
+    const idempotent = !init.method || init.method === "GET" || init.method === "HEAD";
+    const send = async () => {
+      let response = await once();
+      for (const delay of idempotent ? this.retryDelaysMs : []) {
+        if (!RETRY_STATUS.has(response.status)) break;
+        const after = Number(response.headers.get("retry-after"));
+        await response.body?.cancel();
+        await Bun.sleep(Number.isFinite(after) && after > 0 && after <= 60 ? after * 1000 : delay);
+        response = await once();
+      }
+      return response;
     };
     let response = await send();
     const header = response.headers.get("www-authenticate") ?? "";
