@@ -187,6 +187,16 @@ withHelm("the islet chart", () => {
     expect(refused({ ...own, kubernetesProvider: { enabled: true, allowReleaseNamespace: true } })).toBe("");
   });
 
+  it("rolls the pods when a ConfigMap or Secret it makes changes", () => {
+    const annotations = (values: Record<string, unknown>) => one(rendered(values), "Deployment").spec.template.metadata.annotations as Record<string, string>;
+    const a = annotations({ ...REQUIRED, database: { url: "postgres://islet:one@db/islet" } });
+    const b = annotations({ ...REQUIRED, database: { url: "postgres://islet:two@db/islet" } });
+    const c = annotations({ ...REQUIRED, database: { url: "postgres://islet:one@db/islet" }, policy: { limits: { running: 9 } } });
+    expect(a["checksum/secret"]).not.toBe(b["checksum/secret"]);
+    expect(a["checksum/config"]).toBe(b["checksum/config"]);
+    expect(a["checksum/config"]).not.toBe(c["checksum/config"]);
+  });
+
   it("refuses a secret anywhere in broker.yaml, which goes in a ConfigMap", () => {
     const base = { ...REQUIRED, database: { existingSecret: "db" } };
     const cases: [Record<string, unknown>, string][] = [
