@@ -1,5 +1,7 @@
 import { afterEach, describe, expect, it } from "bun:test";
-import { request } from "node:http";
+import { createServer, request, type Server } from "node:http";
+import { connect } from "node:net";
+import { drainServer, trackUpgrades } from "./broker/http.ts";
 import { TOKENS, testBroker } from "./testkit.ts";
 
 /**
@@ -103,4 +105,42 @@ describe("a broker shutting down", () => {
     await closing;
     agent.destroy();
   });
+
+  it("ends an upgraded connection (an interactive :run) at the end of the grace, tracked or not", async () => {
+    const upgradingServer = async (tracked: boolean) => {
+      const server = createServer((_req, res) => res.end("ok"));
+      if (tracked) trackUpgrades(server);
+      server.on("upgrade", (_req, socket) => socket.write("HTTP/1.1 101 Switching Protocols\r\nupgrade: websocket\r\nconnection: upgrade\r\n\r\n"));
+      await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+      return server;
+    };
+    const upgradedClient = async (server: Server) => {
+      const client = connect((server.address() as { port: number }).port, "127.0.0.1");
+      const ended = new Promise<boolean>((resolve) => client.once("end", () => resolve(true)).once("close", () => resolve(false)));
+      client.on("error", () => undefined);
+      client.write("GET /v1/environments/x:run HTTP/1.1\r\nhost: a\r\nupgrade: websocket\r\nconnection: upgrade\r\nsec-websocket-key: dGhlIHNhbXBsZSBub25jZQ==\r\nsec-websocket-version: 13\r\n\r\n");
+      await new Promise((resolve) => client.once("data", resolve));
+      return { client, ended };
+    };
+    for (const tracked of [true, false]) {
+      const server = await upgradingServer(tracked);
+      const { client, ended } = await upgradedClient(server);
+      const started = Date.now();
+      const done = await Promise.race([drainServer(server, 500).then(() => "drained"), Bun.sleep(8000).then(() => "still waiting")]);
+      expect(done).toBe("drained");
+      expect(Date.now() - started).toBeLessThan(3000);
+      // Tracked (the broker's servers), the client is told with a FIN that the connection is over.
+      if (tracked) expect(await ended).toBe(true);
+      client.destroy();
+    }
+  }, 30_000);
+
+  it("settles both of two close() calls at once (SIGINT, then SIGTERM), with an event stream open", async () => {
+    const t = await testBroker({ config: { shutdownGraceSeconds: 3 } });
+    const stream = await fetch(`${t.url}/v1/environments/events`, { headers: { authorization: `Bearer ${TOKENS.alice}` } });
+    const text = stream.text();
+    const results = await Promise.allSettled([t.close(), t.close()]);
+    expect(results.map((r) => r.status)).toEqual(["fulfilled", "fulfilled"]);
+    expect(await text).toEndWith("retry: 1000\n\n");
+  }, 30_000);
 });

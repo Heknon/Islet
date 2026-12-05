@@ -58,16 +58,18 @@ export function selfProviders<P extends Record<string, { cli: string[] } | { htt
   return Object.fromEntries(Object.entries(providers).map(([name, p]) => [name, "cli" in p && p.cli[0] === "islet" ? { ...p, cli: [...selfCommand(), ...p.cli.slice(1)] } : p])) as P;
 }
 
-/** Stop cleanly on Ctrl-C or SIGTERM, then exit 0. */
+/** Stop cleanly on Ctrl-C or SIGTERM, then exit 0. A second signal while stopping does not stop twice. */
 function untilSignal(running: Running[], shutdown: () => Promise<void> = async () => {}): Promise<number> {
   return new Promise((done) => {
-    for (const signal of ["SIGINT", "SIGTERM"] as const) {
-      process.once(signal, () => {
-        void Promise.allSettled(running.map((r) => r.close()))
-          .then(shutdown)
-          .then(() => done(0));
-      });
-    }
+    let stopping = false;
+    const stop = () => {
+      if (stopping) return;
+      stopping = true;
+      void Promise.allSettled(running.map((r) => r.close()))
+        .then(shutdown)
+        .then(() => done(0));
+    };
+    for (const signal of ["SIGINT", "SIGTERM"] as const) process.on(signal, stop);
   });
 }
 
@@ -98,8 +100,15 @@ async function serverStart(argv: string[], ctx: Ctx): Promise<number> {
   const running: Running[] = [broker];
   createLogger({ service: "islet-broker" }).info("Listening", { url: broker.url });
   if (config.gateway && !values["no-gateway"]) {
-    const gateway = await startGateway({ ...config, gateway: config.gateway });
+    // One metrics listener per process: the gateway's instruments go on the broker's. A gateway that cannot listen
+    // stops the start, broker included, with a non-zero exit: a process half up would pass its probes.
+    const gateway = await startGateway({ ...config, gateway: config.gateway }, { brokerMetrics: broker.broker.metrics.metrics }).catch(async (error: unknown) => {
+      await broker.close().catch(() => undefined);
+      await tracing.shutdown().catch(() => undefined);
+      throw error;
+    });
     running.push(gateway);
+    broker.attachGateway(() => gateway.gateway.server.listening);
     createLogger({ service: "islet-gateway" }).info("Listening", { url: gateway.url });
   }
   return untilSignal(running, () => tracing.shutdown());
@@ -330,8 +339,9 @@ async function startLocal(ctx: Ctx, options: { port?: string | undefined; data?:
     const db = adaptPglite(await openLocalDb(join(dataDir, "postgres")));
     const broker = await startBroker(config, { db, policy: localPolicy() });
     running.unshift(broker);
-    const gateway = await startGateway({ ...config, gateway: config.gateway! });
+    const gateway = await startGateway({ ...config, gateway: config.gateway! }, { brokerMetrics: broker.broker.metrics.metrics });
     running.unshift(gateway);
+    broker.attachGateway(() => gateway.gateway.server.listening);
     // The data directory is a path in the person's home: it goes to their terminal below, never into a log.
     createLogger({ service: "islet-broker" }).info("Listening", { url: broker.url });
     createLogger({ service: "islet-gateway" }).info("Listening", { url: gateway.url });

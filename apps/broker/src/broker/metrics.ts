@@ -78,8 +78,9 @@ export function brokerMetrics(options: { env?: NodeJS.ProcessEnv; db: Db }) {
 export type BrokerMetrics = ReturnType<typeof brokerMetrics>;
 
 /** The gateway's metrics: proxied latency, open tunnels and bytes, by bounded labels only. */
-export function gatewayMetrics(env?: NodeJS.ProcessEnv) {
-  const metrics: Metrics = createMetrics({ service: "islet-gateway", ...(env ? { env } : {}) });
+export function gatewayMetrics(env?: NodeJS.ProcessEnv, shared?: Metrics) {
+  // In the broker's process the gateway's instruments go on the broker's metrics, served on its one listener.
+  const metrics: Metrics = shared ?? createMetrics({ service: "islet-gateway", ...(env ? { env } : {}) });
   return {
     metrics,
     requestDuration: metrics.histogram("islet_gateway_request_duration_seconds", "Gateway latency until the upstream answers (HTTP) or the tunnel is up (WebSocket), by kind and outcome", { unit: "s", buckets: SECONDS_BUCKETS }),

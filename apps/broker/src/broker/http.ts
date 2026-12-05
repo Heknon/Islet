@@ -39,6 +39,8 @@ export interface HttpOptions {
    * reconnect at once instead of on a cut connection.
    */
   drain?: AbortSignal;
+  /** Whether the gateway running in this process still listens (RunningBroker.attachGateway); it fails /readyz. */
+  gateway?: { listening?: () => boolean };
 }
 
 /**
@@ -694,7 +696,9 @@ export function createBrokerHandler(broker: Broker, options: HttpOptions) {
       // Details (which check, why) only for whoever holds the metrics token; everyone else gets ok or failed.
       const token = broker.metricsToken;
       const detailed = !!token && secretMatches(req.headers.authorization, token);
-      const readiness = await broker.readiness();
+      const checked = await broker.readiness();
+      const gatewayDown = options.gateway?.listening ? !options.gateway.listening() : undefined;
+      const readiness = gatewayDown === undefined ? checked : { ...checked, ready: checked.ready && !gatewayDown, checks: { ...checked.checks, gateway: gatewayDown ? ("failed" as const) : ("ok" as const) } };
       return sendJson(res, readiness.ready ? 200 : 503, detailed ? readiness : { ready: readiness.ready, checks: readiness.checks, ...(readiness.ticks ? { ticks: readiness.ticks } : {}) });
     }
     const tick = TICK_ROUTE.exec(path);
@@ -1516,6 +1520,18 @@ export function createUpgradeHandler(broker: Broker, options: HttpOptions) {
 
 /** Requests each server is in the middle of, for a graceful close (drainServer). */
 const inFlight = new WeakMap<Server, Set<ServerResponse>>();
+/** Connections each server handed to its upgrade handler (an interactive :run), which closing the server leaves open. */
+const upgraded = new WeakMap<Server, Set<Duplex>>();
+
+/** Keeps the sockets `server` upgrades, so drainServer can end them; call before adding the upgrade handler. */
+export function trackUpgrades(server: Server): void {
+  const open = new Set<Duplex>();
+  upgraded.set(server, open);
+  server.on("upgrade", (_req: IncomingMessage, socket: Duplex) => {
+    open.add(socket);
+    socket.once("close", () => open.delete(socket));
+  });
+}
 
 export function createBrokerServer(broker: Broker, options: HttpOptions): Server {
   const handler = createBrokerHandler(broker, options);
@@ -1532,24 +1548,33 @@ export function createBrokerServer(broker: Broker, options: HttpOptions): Server
     });
   });
   inFlight.set(server, open);
+  trackUpgrades(server);
   server.on("upgrade", createUpgradeHandler(broker, options));
   return server;
 }
 
 /**
  * Closes a server gracefully: it stops accepting connections, closes idle kept-alive ones, waits up to `graceMs`
- * for the requests in flight to answer, and only then cuts whatever is left (WebSocket upgrades among them).
+ * for the requests in flight to answer and the upgraded connections (trackUpgrades) to finish, and only then cuts
+ * whatever is left. An upgraded connection is a tunnel of the client's own WebSocket frames, so it is ended with a
+ * FIN (the client reconnects, as from the gateway) rather than a frame slipped between them, then destroyed.
  */
 export async function drainServer(server: Server, graceMs: number): Promise<void> {
   if (!server.listening) return;
   const closed = new Promise<void>((resolve) => server.close(() => resolve()));
   server.closeIdleConnections();
   const open = inFlight.get(server);
+  const tunnels = upgraded.get(server);
   const deadline = Date.now() + graceMs;
-  while (open?.size && Date.now() < deadline) {
+  while ((open?.size || tunnels?.size) && Date.now() < deadline) {
     await new Promise((resolve) => setTimeout(resolve, 50));
     server.closeIdleConnections();
   }
   server.closeAllConnections();
-  await closed;
+  for (const socket of tunnels ?? []) socket.end();
+  if (tunnels?.size) await new Promise((resolve) => setTimeout(resolve, 200));
+  for (const socket of tunnels ?? []) socket.destroy();
+  // A connection upgraded on a server nobody tracked keeps close() waiting: the listener is closed already, so
+  // stop waiting after a moment rather than hang the shutdown.
+  await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1000).unref())]);
 }

@@ -308,7 +308,8 @@ export type ReadinessState = z.infer<typeof ReadinessState>;
  */
 export const Readiness = z.object({
   ready: z.boolean(),
-  checks: z.object({ postgres: ReadinessState, encryptionKey: ReadinessState, snapshotStore: ReadinessState }),
+  /** `gateway`: the gateway in the same process (`islet server start` with a gateway section) is listening. */
+  checks: z.object({ postgres: ReadinessState, encryptionKey: ReadinessState, snapshotStore: ReadinessState, gateway: ReadinessState.optional() }),
   /**
    * Background jobs (`background.mode`), reported and never failing readiness: `in-process` runs them on timers;
    * in external mode `ok` means a scheduler calls the tick endpoint as often as each job needs, `stale` that some

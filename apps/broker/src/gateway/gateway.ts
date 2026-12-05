@@ -996,6 +996,7 @@ export function createGateway(options: GatewayOptions): Gateway {
   // A gateway that starts (or restarts) learns at once of the last minutes' revocations, for tokens still held.
   void checkRevocations();
 
+  let closing: Promise<void> | undefined;
   return {
     server,
     metrics,
@@ -1007,22 +1008,24 @@ export function createGateway(options: GatewayOptions): Gateway {
         applyPage(page);
       },
     },
-    async close() {
-      clearInterval(timer);
-      clearInterval(revocationTimer);
-      // Stop accepting first, so nothing new starts on a gateway that is going away.
-      const closed = new Promise<void>((resolve) => server.close(() => resolve()));
-      server.closeIdleConnections();
-      await flushActivity();
-      // A tunnel carries the client's WebSocket frames as they are, so the gateway cannot slip a close frame between
-      // them; it ends each client connection with a FIN instead of a reset, and the client (islet shell, the console)
-      // reconnects to another replica and resumes the session the environment kept.
-      for (const socket of tunnels) socket.end();
-      await new Promise((resolve) => setTimeout(resolve, tunnels.size ? 200 : 0));
-      for (const socket of tunnels) socket.destroy();
-      server.closeAllConnections();
-      await closed;
-      await metrics.metrics.shutdown().catch(() => undefined);
-    },
+    close: () => (closing ??= closeOnce()),
   };
+  async function closeOnce() {
+    clearInterval(timer);
+    clearInterval(revocationTimer);
+    // Stop accepting first, so nothing new starts on a gateway that is going away.
+    const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+    server.closeIdleConnections();
+    await flushActivity();
+    // A tunnel carries the client's WebSocket frames as they are, so the gateway cannot slip a close frame between
+    // them; it ends each client connection with a FIN instead of a reset, and the client (islet shell, the console)
+    // reconnects to another replica and resumes the session the environment kept.
+    for (const socket of tunnels) socket.end();
+    await new Promise((resolve) => setTimeout(resolve, tunnels.size ? 200 : 0));
+    for (const socket of tunnels) socket.destroy();
+    server.closeAllConnections();
+    await closed;
+    // Metrics given by the caller (the broker's, in its process) are the caller's to shut down.
+    if (!options.metrics) await metrics.metrics.shutdown().catch(() => undefined);
+  }
 }
