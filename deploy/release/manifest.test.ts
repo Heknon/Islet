@@ -127,3 +127,14 @@ describe("the release manifest's own artifacts", () => {
     expect(run.stderr).toContain("missing --bundle-image");
   });
 });
+
+describe("the sample manifest in docs/air-gap.md", () => {
+  it("quotes this checkout's chart digest and the bundled services' images as values.yaml pins them", () => {
+    const doc = readFileSync(resolve(import.meta.dir, "../../docs/air-gap.md"), "utf8");
+    const sample = parseManifest(/```yaml\n(apiVersion: islet\/1\nkind: Release[\s\S]*?)```/.exec(doc)![1]!);
+    const quoted = (name: string) => sample.artifacts.find((a) => a.name === name)!;
+    const { tgz, chart } = packChart(CHART, sample.version, 0);
+    expect(quoted("islet/charts/islet").digest).toBe(chartArtifact(tgz, chart).digest);
+    for (const image of chartServiceImages(CHART)) expect(quoted(image.name)).toEqual(image);
+  });
+});
