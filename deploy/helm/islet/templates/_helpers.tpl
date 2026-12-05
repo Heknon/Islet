@@ -74,8 +74,8 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- fail "snapshots.store pvc with ReadWriteOnce mounts on one node only: use ReadWriteMany (NFS, CephFS, EFS), S3, or replicaCount 1" -}}
 {{- end -}}
 {{- $envProviders := false -}}
-{{- range concat .Values.secretEnv .Values.extraEnv }}{{ if eq .name "ISLET_AUTH_PROVIDERS" }}{{ $envProviders = true }}{{ end }}{{ end -}}
-{{- if and (not .Values.auth.providers) (not $envProviders) (not (dig "auth" "tokens" nil .Values.config)) -}}
+{{- range concat .Values.secretEnv .Values.extraEnv }}{{ if or (eq .name "ISLET_AUTH_PROVIDERS") (eq .name "ISLET_AUTH_TOKENS") }}{{ $envProviders = true }}{{ end }}{{ end -}}
+{{- if and (not .Values.auth.providers) (not $envProviders) -}}
 {{- fail "auth.providers is empty: add an oidc, ldap or password provider so people can sign in (docs/operations/kubernetes.md#sign-in)" -}}
 {{- end -}}
 {{- if and (eq .Values.snapshots.store "s3") (or (not .Values.snapshots.s3.endpoint) (not .Values.snapshots.s3.bucket)) -}}
@@ -126,6 +126,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- $_ := set $config "environmentGatewayUrl" (printf "ws://%s:%d" $service (int .Values.service.gatewayPort)) -}}
 {{- end -}}
 {{- $merged := mustMergeOverwrite $config (deepCopy .Values.config) -}}
+{{- include "islet.noSecrets" (dict "path" "" "value" $merged) -}}
 {{- toYaml $merged -}}
 {{- end -}}
 
@@ -139,4 +140,38 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
   "networkProfiles" .Values.kubernetesProvider.networkProfiles
 -}}
 {{- toYaml (mustMergeOverwrite $config (deepCopy .Values.kubernetesProvider.config)) -}}
+{{- end -}}
+
+{{/*
+Fails the render on a secret in broker.yaml, which goes in a ConfigMap: a key named like one (a token, secret,
+password, key or credential, other than a ...Env or ...File that names where the value is), a database URL, or a
+URL carrying a password. Called with (dict "path" "" "value" <the config>).
+*/}}
+{{- define "islet.noSecrets" -}}
+{{- $path := .path -}}
+{{- if kindIs "map" .value -}}
+{{- range $key, $value := .value -}}
+{{- $at := ternary $key (printf "%s.%s" $path $key) (eq $path "") -}}
+{{- $named := or (regexMatch "(?i)(secret|password|passwd|token|credential)" $key) (regexMatch "(^key|Key)$" $key) -}}
+{{- $indirect := regexMatch "(Env|File|Name|Ref|Hours|Seconds|Minutes)$" $key -}}
+{{- if and $named (not $indirect) (not (kindIs "bool" $value)) (not (kindIs "float64" $value)) (not (kindIs "int64" $value)) -}}
+{{- if eq $at "auth.tokens" -}}
+{{- fail "auth.tokens would put API tokens in the ConfigMap: set ISLET_AUTH_TOKENS (the same map, as JSON) with secretEnv from a Secret" -}}
+{{- end -}}
+{{- fail (printf "%s would put a secret in the ConfigMap: give it from a Secret, with secretEnv and the setting's ...Env form (%sEnv) where broker.yaml has one (docs/operations/kubernetes.md#secrets)" $at $key) -}}
+{{- end -}}
+{{- if and (eq $at "database.url") $value -}}
+{{- fail "config.database.url would put the database password in the ConfigMap: use database.url or database.existingSecret, which go in a Secret" -}}
+{{- end -}}
+{{- include "islet.noSecrets" (dict "path" $at "value" $value) -}}
+{{- end -}}
+{{- else if kindIs "slice" .value -}}
+{{- range $i, $value := .value -}}
+{{- include "islet.noSecrets" (dict "path" (printf "%s[%d]" $path $i) "value" $value) -}}
+{{- end -}}
+{{- else if kindIs "string" .value -}}
+{{- if regexMatch "^[a-zA-Z][a-zA-Z0-9+.-]*://[^/@\\s:]+:[^/@\\s]+@" .value -}}
+{{- fail (printf "%s is a URL with a password in it, which would go in the ConfigMap: pass it by variable from a Secret (secretEnv)" $path) -}}
+{{- end -}}
+{{- end -}}
 {{- end -}}

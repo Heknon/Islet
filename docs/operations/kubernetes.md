@@ -46,7 +46,7 @@ spec:
     - { secretKey: gateway-secret, remoteRef: { key: islet/keys, property: gateway-secret } }
 ```
 
-`database.url` in the values also works: the chart then puts the URL in a Secret of its own. Nothing secret ever goes into the ConfigMap that holds `broker.yaml`; the schema refuses `encryptionKey` and `gatewaySecret` under `config`.
+`database.url` in the values also works: the chart then puts the URL in a Secret of its own. Nothing secret ever goes into the ConfigMap that holds `broker.yaml`. The render fails on any key there named like a secret (a token, secret, password, key or credential), other than the `...Env` and `...File` settings that say where one is, on `database.url` under `config`, and on a URL with a password in it. Give such a value from a Secret with `secretEnv` instead: an OIDC client secret as `clientSecretEnv`, an LDAP bind password as `bindPasswordEnv`, and static API tokens as `ISLET_AUTH_TOKENS`, the `auth.tokens` map as JSON.
 
 ## Install
 

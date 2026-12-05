@@ -171,6 +171,26 @@ withHelm("the islet chart", () => {
     expect(refused({ ...REQUIRED, database: { url: "postgres://x" } })).toBe("");
   });
 
+  it("refuses a secret anywhere in broker.yaml, which goes in a ConfigMap", () => {
+    const base = { ...REQUIRED, database: { existingSecret: "db" } };
+    const cases: [Record<string, unknown>, string][] = [
+      [{ config: { auth: { tokens: { "SUPERSECRETTOKEN-0123456789": { user: "ops", admin: true } } } } }, "ISLET_AUTH_TOKENS"],
+      [{ auth: { providers: [{ kind: "oidc", id: "c", issuer: "https://x.example.com", clientId: "a", clientSecret: "OIDC-CLIENT-SECRET-VALUE" }] } }, "auth.providers[0].clientSecret"],
+      [{ auth: { providers: [{ kind: "ldap", id: "l", url: "ldaps://x.example.com", bindDN: "cn=a", bindPassword: "LDAP-BIND-PASSWORD", userSearchBase: "o=x" }] } }, "auth.providers[0].bindPassword"],
+      [{ config: { database: { url: "postgres://u:DBPASSWORD@h/db" } } }, "config.database.url"],
+      [{ config: { telemetry: { hashKey: "0123456789abcdef0123" } } }, "telemetry.hashKey"],
+      [{ config: { audit: { sinks: [{ kind: "http", url: "https://u:p@x.example.com/a" }] } } }, "audit.sinks[0].url"],
+    ];
+    for (const [values, says] of cases) {
+      const error = refused({ ...base, ...values });
+      expect(error).toContain(says);
+      expect(error).toContain("ConfigMap");
+    }
+    // Named by variable, the same settings render.
+    expect(refused({ ...base, secretEnv: [{ name: "ISLET_AUTH_TOKENS", secretName: "islet-tokens", key: "tokens" }], auth: { providers: [] } })).toBe("");
+    expect(refused({ ...base, auth: { providers: [{ kind: "ldap", id: "l", url: "ldaps://x.example.com", bindDN: "cn=a", bindPasswordEnv: "LDAP_PW", userSearchBase: "o=x" }] } })).toBe("");
+  });
+
   it("is valid against the Kubernetes API schemas (kubeconform)", () => {
     if (!KUBECONFORM) return console.warn("kubeconform not found: skipped (set ISLET_KUBECONFORM)");
     for (const values of [EVERYTHING, BUNDLED]) {

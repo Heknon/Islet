@@ -825,6 +825,8 @@ export function loadBrokerConfig(path: string, env: NodeJS.ProcessEnv = process.
   const rel = (p: string | undefined) => (p === undefined ? undefined : resolve(base, p));
   const encryptionKey = env.ISLET_ENCRYPTION_KEY ? parseOrThrow(Base64Key, env.ISLET_ENCRYPTION_KEY, "ISLET_ENCRYPTION_KEY") : config.encryptionKey;
   const providers = env.ISLET_AUTH_PROVIDERS ? parseOrThrow(z.array(AuthProviderConfig), JSON.parse(env.ISLET_AUTH_PROVIDERS), "ISLET_AUTH_PROVIDERS") : config.auth.providers;
+  // API tokens from a Secret (a JSON map, as auth.tokens), so broker.yaml can sit in a ConfigMap.
+  const tokens = env.ISLET_AUTH_TOKENS ? parseOrThrow(StaticTokens, JSON.parse(env.ISLET_AUTH_TOKENS), "ISLET_AUTH_TOKENS") : config.auth.tokens;
   return {
     ...config,
     dataDir: resolve(base, config.dataDir),
@@ -835,7 +837,7 @@ export function loadBrokerConfig(path: string, env: NodeJS.ProcessEnv = process.
     audit: { sinks: config.audit.sinks.map((sink) => (sink.kind === "file" && sink.path ? { ...sink, path: resolve(base, sink.path) } : sink)) },
     ...(encryptionKey ? { encryptionKey } : {}),
     // A client secret file is read relative to broker.yaml, like every other path in it.
-    auth: { ...config.auth, providers: providers.map((p) => (p.kind === "oidc" && p.clientSecretFile ? { ...p, clientSecretFile: resolve(base, p.clientSecretFile) } : p)) },
+    auth: { ...config.auth, tokens, providers: providers.map((p) => (p.kind === "oidc" && p.clientSecretFile ? { ...p, clientSecretFile: resolve(base, p.clientSecretFile) } : p)) },
     ...(env.ISLET_MODE ? { mode: parseOrThrow(BrokerConfig.shape.mode, env.ISLET_MODE, "ISLET_MODE") } : {}),
     ui: { ...(config.ui.dir ? { dir: resolve(base, config.ui.dir) } : {}) },
     snapshots: config.snapshots.store.kind === "filesystem" && config.snapshots.store.dir ? { ...config.snapshots, store: { kind: "filesystem", dir: resolve(base, config.snapshots.store.dir) } } : config.snapshots,

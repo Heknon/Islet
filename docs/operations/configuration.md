@@ -46,6 +46,7 @@ openssl rand -base64 32
 | `ISLET_DATABASE_URL` | `database.url` |
 | `ISLET_GATEWAY_SECRET` | `gatewaySecret` |
 | `ISLET_AUTH_PROVIDERS` | `auth.providers`, as a JSON list |
+| `ISLET_AUTH_TOKENS` | `auth.tokens`, as a JSON map |
 | `ISLET_MODE` | `mode`: `self-hosted` (the default) or `cloud` |
 | `ISLET_LOG_LEVEL` | The log level, `info` by default |
 
