@@ -81,6 +81,9 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- if and .Values.kubernetesProvider.enabled (eq (include "islet.environmentNamespace" .) .Release.Namespace) (not .Values.kubernetesProvider.allowReleaseNamespace) -}}
 {{- fail "kubernetes.namespace.name is the release's namespace: environments would run where the control plane keeps its Secrets, with the provider's rights. Use a namespace of their own (the default), or set kubernetesProvider.allowReleaseNamespace: true" -}}
 {{- end -}}
+{{- if and .Values.minio.bundled.enabled (ne .Values.snapshots.store "none") -}}
+{{- fail "minio.bundled.enabled stores snapshots in its own bucket: leave snapshots.store at none" -}}
+{{- end -}}
 {{- if and (eq .Values.snapshots.store "s3") (or (not .Values.snapshots.s3.endpoint) (not .Values.snapshots.s3.bucket)) -}}
 {{- fail "snapshots.store s3 needs snapshots.s3.endpoint and snapshots.s3.bucket" -}}
 {{- end -}}
@@ -112,7 +115,10 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- if .Values.keys.metricsTokenKey }}{{ $_ := set $metrics "tokenEnv" "ISLET_METRICS_TOKEN" }}{{ end -}}
 {{- $_ := set $config "telemetry" (dict "metrics" $metrics) -}}
 {{- end -}}
-{{- if eq .Values.snapshots.store "s3" -}}
+{{- if .Values.minio.bundled.enabled -}}
+{{- $s3 := dict "kind" "s3" "endpoint" (printf "http://%s-minio:9000" (include "islet.fullname" .)) "bucket" .Values.minio.bundled.bucket "region" "us-east-1" "prefix" .Values.snapshots.s3.prefix "forcePathStyle" true -}}
+{{- $_ := set $config "snapshots" (dict "store" $s3) -}}
+{{- else if eq .Values.snapshots.store "s3" -}}
 {{- $s3 := dict "kind" "s3" "endpoint" .Values.snapshots.s3.endpoint "bucket" .Values.snapshots.s3.bucket "region" .Values.snapshots.s3.region "prefix" .Values.snapshots.s3.prefix "forcePathStyle" .Values.snapshots.s3.forcePathStyle -}}
 {{- $_ := set $config "snapshots" (dict "store" $s3) -}}
 {{- else if eq .Values.snapshots.store "pvc" -}}

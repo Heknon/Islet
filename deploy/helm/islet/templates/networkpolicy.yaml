@@ -57,6 +57,15 @@ spec:
       ports:
         - { port: 5432, protocol: TCP }
     {{- end }}
+    {{- if .Values.minio.bundled.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: islet-minio
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - { port: 9000, protocol: TCP }
+    {{- end }}
     {{- if .Values.kubernetesProvider.enabled }}
     # The gateway dials environments' pods; the Kubernetes API is yours to add under rules (its address).
     - to:

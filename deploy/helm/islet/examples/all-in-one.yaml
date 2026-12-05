@@ -1,0 +1,46 @@
+# Everything in the cluster, for evaluation and small installs: the bundled Postgres, the bundled MinIO for
+# snapshots, and the in-cluster provider (environments as pods in <release>-environments). Neither bundled service
+# has backups or failover: for production see examples/production.yaml (CloudNativePG or a managed Postgres, cloud
+# S3 or the MinIO operator). One Secret (docs/operations/kubernetes.md#all-in-one-install), then:
+#   helm install islet deploy/helm/islet -n islet -f deploy/helm/islet/examples/all-in-one.yaml \
+#     --set publicUrl=https://islet.example.com --set gatewayUrl=wss://gw.example.com
+publicUrl: https://islet.example.com
+gatewayUrl: wss://gw.example.com
+replicaCount: 1
+
+# encryption-key, gateway-secret, postgres-password, minio-root-user, minio-root-password and admin-tokens.
+keys:
+  existingSecret: islet-keys
+
+postgres:
+  bundled:
+    enabled: true
+
+minio:
+  bundled:
+    enabled: true
+
+kubernetesProvider:
+  enabled: true
+  # Where environments reach the control plane: the pod CIDR (k3s's default here; set your cluster's).
+  brokerEgress:
+    - { cidr: 10.42.0.0/16, ports: [8080, 8081] }
+
+# Islet's own password accounts, and an admin token from the Secret: sign in with it (islet login <url> --token),
+# then invite people from the console.
+auth:
+  providers:
+    - kind: password
+secretEnv:
+  - { name: ISLET_AUTH_TOKENS, secretName: islet-keys, key: admin-tokens }
+
+policy:
+  apiVersion: islet/1
+  kind: Policy
+  images:
+    allow: ["**"]
+  networkProfiles:
+    open: { egress: ["**"], default: true }
+  snapshots: { enabled: true, interval: 30m, retention: 30d, keep: 3, maxSize: 256mb }
+  limits:
+    perUser: { running: 4, total: 20 }

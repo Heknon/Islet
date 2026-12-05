@@ -111,7 +111,14 @@ spec:
               valueFrom:
                 secretKeyRef: { name: {{ include "islet.databaseSecret" . }}, key: {{ include "islet.databaseSecretKey" . }} }
             {{- end }}
-            {{- if and (eq .Values.snapshots.store "s3") .Values.snapshots.s3.existingSecret }}
+            {{- if .Values.minio.bundled.enabled }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.minio.bundled.rootUserKey }} }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.minio.bundled.rootPasswordKey }} }
+            {{- else if and (eq .Values.snapshots.store "s3") .Values.snapshots.s3.existingSecret }}
             - name: AWS_ACCESS_KEY_ID
               valueFrom:
                 secretKeyRef: { name: {{ .Values.snapshots.s3.existingSecret }}, key: {{ .Values.snapshots.s3.accessKeyIdKey }} }

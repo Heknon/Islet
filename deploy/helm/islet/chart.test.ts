@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { afterAll, describe, expect, it } from "bun:test";
 import { loadBrokerConfig } from "../../../apps/broker/src/config.ts";
 import { parseConfig } from "../../../providers/kubernetes/src/config.ts";
+import { Policy } from "../../../packages/protocol/src/index.ts";
 
 /**
  * The control-plane chart, rendered with `helm template`. Needs helm (ISLET_HELM or on PATH) and, for the schema
@@ -66,7 +67,7 @@ const EVERYTHING = {
   snapshots: { store: "s3", s3: { endpoint: "https://s3.example.com", bucket: "islet", existingSecret: "islet-s3" } },
   secretEnv: [{ name: "ISLET_OIDC_SECRET", secretName: "islet-oidc", key: "client-secret" }],
 };
-const BUNDLED = { ...REQUIRED, postgres: { bundled: { enabled: true } } };
+const BUNDLED = { ...REQUIRED, postgres: { bundled: { enabled: true } }, minio: { bundled: { enabled: true } } };
 
 withHelm("the islet chart", () => {
   it("runs the control plane as a restricted, read-only, non-root pod", () => {
@@ -134,6 +135,7 @@ withHelm("the islet chart", () => {
     for (const [file, extra] of [
       ["production.yaml", {}],
       ["air-gap.yaml", { digest: `sha256:${"0".repeat(64)}` }],
+      ["all-in-one.yaml", {}],
     ] as const) {
       const values = Bun.YAML.parse(readFileSync(join(CHART, "examples", file), "utf8")) as Record<string, any>;
       Object.assign(values.image ?? {}, extra);
@@ -142,6 +144,18 @@ withHelm("the islet chart", () => {
       const dir = scratch("example");
       for (const [name, text] of Object.entries(map.data!)) writeFileSync(join(dir, name), text);
       const config = loadBrokerConfig(join(dir, "broker.yaml"), { ISLET_GATEWAY_SECRET: "g".repeat(32) });
+      if (file === "all-in-one.yaml") {
+        // Snapshots go to the bundled MinIO, with its root credentials from the keys Secret; the policy is valid.
+        expect(config.snapshots.store).toMatchObject({ kind: "s3", endpoint: "http://t-islet-minio:9000", bucket: "islet-snapshots", forcePathStyle: true });
+        expect(Policy.parse(Bun.YAML.parse(map.data!["policy.yaml"]!)).snapshots.enabled).toBe(true);
+        const env = one(docs, "Deployment").spec.template.spec.containers[0].env as { name: string; valueFrom?: any }[];
+        expect(env.find((e) => e.name === "AWS_ACCESS_KEY_ID")?.valueFrom?.secretKeyRef).toEqual({ name: "islet-keys", key: "minio-root-user" });
+        expect(env.find((e) => e.name === "ISLET_AUTH_TOKENS")?.valueFrom?.secretKeyRef).toEqual({ name: "islet-keys", key: "admin-tokens" });
+        const minio = one(docs, "StatefulSet", "t-islet-minio").spec.template.spec;
+        expect(minio.containers[0].image).toMatch(/@sha256:[0-9a-f]{64}$/);
+        expect(one(docs, "StatefulSet", "t-islet-postgres").spec.template.spec.containers[0].image).toMatch(/@sha256:[0-9a-f]{64}$/);
+        expect(docs.filter((d) => d.kind === "Namespace").map((d) => d.metadata.name)).toEqual(["t-environments"]);
+      }
       if (file === "air-gap.yaml") {
         // Nothing reaches the internet on the broker's own initiative: no exchange-rate fetch.
         expect(config.cost.exchangeRates.source).toBe("fixed");

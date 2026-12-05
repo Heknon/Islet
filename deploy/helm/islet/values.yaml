@@ -56,7 +56,8 @@ database:
 postgres:
   bundled:
     enabled: false
-    image: mirror.gcr.io/library/postgres:16.6
+    # Pinned by digest; the release manifest lists it, so airgap mirror carries it.
+    image: mirror.gcr.io/library/postgres:16.6@sha256:557fea37a744d5f4c8faab304b0a90858b53ab119735a88c131fd19dab802f36
     # The password, from the keys Secret (keys.existingSecret) under this key. Hex or URL-safe characters only.
     passwordKey: postgres-password
     storage: 8Gi
@@ -95,6 +96,25 @@ agents:
   offlineAfterSeconds: 90
 
 # Where environment snapshots go when policy turns snapshots on.
+# FOR EVALUATION AND SMALL INSTALLS, NOT FOR PRODUCTION: a single MinIO pod with one volume for snapshots, no
+# replication, no backups. Enabled, snapshots go to its bucket (snapshots.store is ignored). Production: cloud S3, or
+# the MinIO operator, with snapshots.store s3.
+minio:
+  bundled:
+    enabled: false
+    # Pinned by digest; the release manifest lists it, so airgap mirror carries it.
+    image: mirror.gcr.io/bitnamilegacy/minio:2024.11.7@sha256:81cd091fb9f14b2e9e9bfa6dbc2bf2d46fdd5eafa6c5e7c9213baf4256ff13d6
+    # Root credentials, from the keys Secret (keys.existingSecret) under these keys. The broker signs in with them.
+    rootUserKey: minio-root-user
+    rootPasswordKey: minio-root-password
+    # Made at start if missing.
+    bucket: islet-snapshots
+    storage: 20Gi
+    storageClass: ""
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 1Gi }
+
 snapshots:
   # none: no store of the operator's (snapshots, if policy enables them, need agents' own stores, or a store below).
   # s3: an S3 API bucket (AWS S3, MinIO, Ceph RGW). pvc: a volume shared by every replica (ReadWriteMany).

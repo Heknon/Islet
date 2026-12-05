@@ -7,7 +7,7 @@ There is one workload, and no migration Job. The broker migrates the database it
 ## What you need
 
 - Kubernetes 1.30 or later, and Helm 3.8 or later (for charts from an OCI registry).
-- Postgres 14 or later, reachable from the pods. The chart can run a single Postgres pod for an evaluation, but not for anything you keep.
+- Postgres 14 or later, reachable from the pods. The chart can run a single Postgres pod, and a single MinIO pod for snapshots, for an evaluation or a small install ([All-in-one install](#all-in-one-install)).
 - An ingress controller or a Gateway API implementation that keeps WebSockets open, and two host names: one for the console and API (`publicUrl`), one for environments (`gatewayUrl`).
 - For snapshots: an S3 bucket (AWS, MinIO, Ceph), or a ReadWriteMany volume.
 
@@ -27,7 +27,7 @@ kubectl -n islet create secret generic islet-oidc --from-literal=client-secret='
 
 | Secret | Keys | Read as |
 | --- | --- | --- |
-| `keys.existingSecret` | `encryption-key`, `gateway-secret`, and `postgres-password` for the bundled Postgres | `ISLET_ENCRYPTION_KEY`, `ISLET_GATEWAY_SECRET` |
+| `keys.existingSecret` | `encryption-key`, `gateway-secret`; `postgres-password` for the bundled Postgres; `minio-root-user` and `minio-root-password` for the bundled MinIO | `ISLET_ENCRYPTION_KEY`, `ISLET_GATEWAY_SECRET`; the MinIO pair also as `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
 | `database.existingSecret` | `url` (`database.existingSecretKey`) | `ISLET_DATABASE_URL` |
 | `secretEnv` entries | any | the variable each entry names, e.g. an OIDC `clientSecretEnv` |
 | `snapshots.s3.existingSecret` | `access-key-id`, `secret-access-key` | `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY` |
@@ -80,6 +80,31 @@ secretEnv:
 
 `helm install` refuses values that would not start: no `publicUrl` or `gatewayUrl`, no sign-in provider, zero or two database sources, a ReadWriteOnce snapshot volume with more than one replica, an unknown key anywhere (`values.schema.json`).
 
+## All-in-one install
+
+`deploy/helm/islet/examples/all-in-one.yaml` runs everything in the cluster: the bundled Postgres, the bundled MinIO for snapshots, and the in-cluster provider, so environments run as pods in `islet-environments`. It needs one Secret and one install:
+
+```sh
+kubectl create namespace islet
+kubectl -n islet create secret generic islet-keys \
+  --from-literal=encryption-key="$(openssl rand -base64 32)" \
+  --from-literal=gateway-secret="$(openssl rand -hex 32)" \
+  --from-literal=postgres-password="$(openssl rand -hex 24)" \
+  --from-literal=minio-root-user=islet \
+  --from-literal=minio-root-password="$(openssl rand -hex 24)" \
+  --from-literal=admin-tokens="{\"$(openssl rand -hex 32)\": {\"user\": \"admin\", \"admin\": true}}"
+helm dependency build deploy/helm/islet
+helm install islet deploy/helm/islet -n islet -f deploy/helm/islet/examples/all-in-one.yaml \
+  --set publicUrl=https://islet.acme.example --set gatewayUrl=wss://gw.acme.example
+```
+
+Sign in with the token from `admin-tokens` (`islet login https://islet.acme.example --token …`), then invite people from the console: the example turns on Islet's own password accounts. The example's `kubernetesProvider.brokerEgress` is k3s's pod CIDR, 10.42.0.0/16; set your cluster's. Each bundled service is one pod on one volume. They have no backups, no failover and no upgrades of their own; a node that goes takes Postgres with it until the volume comes back. Use the example to try Islet or for a team that can lose a day. For anything you keep:
+
+- Postgres: [CloudNativePG](https://cloudnative-pg.io) in the cluster (replicas, failover, backups to object storage), or your cloud's managed Postgres. Give the chart its URL as `database.existingSecret` and turn `postgres.bundled` off.
+- Snapshots: your cloud's S3, or the [MinIO operator](https://min.io/docs/minio/kubernetes/upstream/) for a distributed MinIO, as `snapshots.store: s3` with `snapshots.s3.existingSecret`. Turn `minio.bundled` off.
+
+`examples/production.yaml` is the values file for that shape. Moving off the bundled Postgres later is a `pg_dump` and a restore into the new one ([Backups](backups.md)), with the same `encryption-key`.
+
 ## Values
 
 | Value | Default | What it sets |
@@ -100,7 +125,8 @@ secretEnv:
 | `autoscaling.enabled` | off | A HorizontalPodAutoscaler on CPU |
 | `podDisruptionBudget.maxUnavailable` | `1` | |
 | `networkPolicy.enabled` | on | Ingress to the API and gateway ports only; `egress.restrict` limits egress too |
-| `postgres.bundled.enabled` | off | A single Postgres pod, for evaluation only |
+| `postgres.bundled.enabled` | off | A single Postgres pod, with a volume and no backups |
+| `minio.bundled.enabled` | off | A single MinIO pod, with a volume, as the snapshot store; the bucket is made at start |
 | `kubernetesProvider.enabled` | off | The in-cluster Kubernetes provider ([below](#agents-or-the-in-cluster-provider)) |
 
 `values.yaml` documents every value. The control plane's own background work (reaping, recovery, the agent-call queue) runs in each replica, and each job is claimed by a row in Postgres, so a job runs once whatever the replica count.
@@ -160,7 +186,7 @@ Read the release notes first, back up the database, then upgrade. [Upgrades](upg
 
 ## Backups
 
-The database and the `islet-keys` Secret are all the state; the pods keep nothing. [Backups](backups.md) says how to back up Postgres and why the encryption key is kept apart. The bundled Postgres has no backups. On a first install the control-plane pods restart once or twice until it accepts connections; the broker exits when it cannot reach Postgres at startup, and Kubernetes starts it again.
+The database and the `islet-keys` Secret are all the state; the pods keep nothing. [Backups](backups.md) says how to back up Postgres and why the encryption key is kept apart. The bundled Postgres and MinIO have no backups. On a first install the control-plane pods restart once or twice until it accepts connections; the broker exits when it cannot reach Postgres at startup, and Kubernetes starts it again.
 
 ## Sizing and availability
 

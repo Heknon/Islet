@@ -156,6 +156,47 @@
         }
       }
     },
+    "minio": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "A bundled MinIO for snapshots: evaluation and small installs only.",
+      "properties": {
+        "bundled": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "enabled": {
+              "type": "boolean"
+            },
+            "image": {
+              "type": "string",
+              "minLength": 1
+            },
+            "rootUserKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "rootPasswordKey": {
+              "type": "string",
+              "minLength": 1
+            },
+            "bucket": {
+              "type": "string",
+              "pattern": "^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$"
+            },
+            "storage": {
+              "type": "string"
+            },
+            "storageClass": {
+              "type": "string"
+            },
+            "resources": {
+              "type": "object"
+            }
+          }
+        }
+      }
+    },
     "auth": {
       "type": "object",
       "additionalProperties": false,
