@@ -139,10 +139,10 @@ describe("a 1 GiB layer", () => {
 
 describe("a registry that wants credentials none were found for", () => {
   it("says where credentials come from, for a bearer token service and for a plain 401", async () => {
-    const locked = Bun.serve({
+    const locked: ReturnType<typeof Bun.serve> = Bun.serve({
       port: 0,
       hostname: "127.0.0.1",
-      fetch(req) {
+      fetch(req): Response {
         const url = new URL(req.url);
         if (url.pathname === "/token") return new Response("{}", { status: 401 });
         if (url.pathname.startsWith("/v2/bearer/")) return new Response("{}", { status: 401, headers: { "www-authenticate": `Bearer realm="http://127.0.0.1:${locked.port}/token",service="t"` } });
