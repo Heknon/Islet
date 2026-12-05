@@ -1,4 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { closeSync, existsSync, openSync, readFileSync, readSync, renameSync, rmSync, writeSync } from "node:fs";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -39,23 +40,39 @@ export function children(bytes: Uint8Array): { mediaType: string | undefined; ma
 
 export const hexOf = (digest: string) => digest.slice("sha256:".length);
 
+/** A file's sha256, read in chunks: a layer of any size never sits in memory whole. */
+export function sha256FileSync(path: string): string {
+  const hash = createHash("sha256");
+  const buffer = Buffer.alloc(CHUNK_READ);
+  const fd = openSync(path, "r");
+  try {
+    for (let n; (n = readSync(fd, buffer, 0, buffer.length, null)) > 0; ) hash.update(buffer.subarray(0, n));
+  } finally {
+    closeSync(fd);
+  }
+  return hash.digest("hex");
+}
+const CHUNK_READ = 4 << 20;
+
 /**
- * Walk the content graph from `digest` using `read`, which returns a blob's bytes or undefined.
- * Every blob read must hash to its digest. With `allowMissing`, absent children are skipped (an
- * image saved for one platform omits the others); otherwise they are an error.
+ * Walk the content graph from `digest` through `path`, which gives the file holding a digest's content or undefined.
+ * Manifests are read (they are small); blobs are only hashed, in chunks. Every file must hash to its digest. With
+ * `allowMissing`, absent children are skipped (an image saved for one platform omits the others); otherwise they
+ * are an error.
  */
-export function walkGraph(digest: string, read: (digest: string) => Uint8Array | undefined, allowMissing: boolean): Set<string> {
+export function walkGraph(digest: string, path: (digest: string) => string | undefined, allowMissing: boolean): Set<string> {
   const reached = new Set<string>();
   const visit = (d: string, isManifest: boolean, required: boolean) => {
     if (reached.has(d)) return;
-    const bytes = read(d);
-    if (!bytes) {
+    const file = path(d);
+    if (!file || !existsSync(file)) {
       if (required) throw new IsletError("invalid_spec", `content ${d} is missing`);
       return;
     }
-    if (`sha256:${sha256Bytes(bytes)}` !== d) throw new IsletError("invalid_spec", `content ${d} does not match its digest`);
+    const bytes = isManifest ? readFileSync(file) : undefined;
+    if (`sha256:${bytes ? sha256Bytes(bytes) : sha256FileSync(file)}` !== d) throw new IsletError("invalid_spec", `content ${d} does not match its digest`);
     reached.add(d);
-    if (!isManifest) return;
+    if (!bytes) return;
     const { manifests, blobs } = children(bytes);
     for (const child of manifests) visit(child.digest, true, !allowMissing);
     for (const child of blobs) visit(child.digest, isManifestType(child.mediaType), !allowMissing);
@@ -63,6 +80,22 @@ export function walkGraph(digest: string, read: (digest: string) => Uint8Array |
   visit(digest, true, true);
   return reached;
 }
+
+/**
+ * A manifest's bytes, or a blob's: in memory (a manifest, a chart), or a Blob, such as Bun.file(path), read a chunk at
+ * a time when pushed.
+ */
+export type Content = Uint8Array | Blob;
+/** The content stored at `path`: a manifest read into memory, anything else left on disk. */
+export const contentAt = (path: string, mediaType: string): Content => (isManifestType(mediaType) ? new Uint8Array(readFileSync(path)) : Bun.file(path));
+const bytesOf = async (content: Content): Promise<Uint8Array> => (content instanceof Uint8Array ? content : new Uint8Array(await content.arrayBuffer()));
+
+/** Blob uploads larger than this go in PATCH chunks of this size (the distribution spec's chunked upload). */
+export const UPLOAD_CHUNK = 16 << 20;
+
+/** What to do about a registry that wants credentials none were found for (registryCredentials says where they come from). */
+const HINT =
+  "for the registry a command pushes to, set ISLET_REGISTRY_USERNAME and ISLET_REGISTRY_PASSWORD; for any registry, an auths entry in ~/.docker/config.json (docker login without a credential helper) is read";
 
 const LOCAL = /^(localhost|127\.\d+\.\d+\.\d+|\[::1\])(:\d+)?$/;
 
@@ -158,7 +191,7 @@ export class Registry {
     const header = response.headers.get("www-authenticate") ?? "";
     const challenge = Challenge.exec(header);
     if (response.status === 401 && /^Basic\b/i.test(header) && !this.basic) {
-      if (!this.credentials) throw new IsletError("unauthorized", `registry ${this.host} asks for a user name and password: set ISLET_REGISTRY_USERNAME and ISLET_REGISTRY_PASSWORD, or log in with docker login`);
+      if (!this.credentials) throw new IsletError("unauthorized", `registry ${this.host} asks for a user name and password: ${HINT}`);
       await response.body?.cancel();
       this.basic = true;
       return send();
@@ -174,7 +207,7 @@ export class Registry {
       const tokenResponse = await fetch(url, authorization ? { headers: { authorization } } : {}).catch(() => undefined);
       const body = z.object({ token: z.string().optional(), access_token: z.string().optional() }).safeParse(await tokenResponse?.json().catch(() => ({})));
       const token = body.success ? (body.data.token ?? body.data.access_token) : undefined;
-      if (!tokenResponse?.ok || !token) throw new IsletError("unauthorized", `registry ${this.host} refused ${this.credentials ? "a token for these credentials" : "an anonymous token"} for ${scope}`);
+      if (!tokenResponse?.ok || !token) throw new IsletError("unauthorized", `registry ${this.host} refused ${this.credentials ? "a token for these credentials" : `an anonymous token`} for ${scope}${this.credentials ? "" : `: ${HINT}`}`);
       registerSecret(token);
       this.tokens.set(scope, token);
       response = await send();
@@ -186,7 +219,8 @@ export class Registry {
     if (response.ok) return response;
     const text = await response.text().catch(() => "");
     const code = response.status === 401 ? "unauthorized" : response.status === 403 ? "forbidden" : response.status === 404 ? "not_found" : "backend_unavailable";
-    throw new IsletError(code, `${what} on ${this.host}: HTTP ${response.status} ${text.slice(0, 200)}`.trim());
+    const hint = response.status === 401 || response.status === 403 ? (this.credentials ? ": the registry refused these credentials, or they lack access to this repository" : `: no credentials were sent; ${HINT}`) : "";
+    throw new IsletError(code, `${what} on ${this.host}: HTTP ${response.status} ${text.slice(0, 200)}`.trim() + hint);
   }
 
   async getManifest(repo: string, digest: string): Promise<{ bytes: Uint8Array; mediaType: string }> {
@@ -204,16 +238,59 @@ export class Registry {
     return new Uint8Array(await response.arrayBuffer());
   }
 
-  async putBlob(repo: string, digest: string, bytes: Uint8Array): Promise<void> {
+  /** A blob written to `path` as it arrives, hashed on the way: never whole in memory. Refused if it does not match. */
+  async getBlobToFile(repo: string, digest: string, path: string): Promise<void> {
+    const response = await this.expectOk(await this.request(repo, false, `/v2/${repo}/blobs/${digest}`), `fetching blob ${repo}@${digest}`);
+    const partial = `${path}.partial`;
+    const hash = createHash("sha256");
+    const fd = openSync(partial, "w");
+    try {
+      if (response.body) {
+        for await (const chunk of response.body) {
+          hash.update(chunk);
+          for (let at = 0; at < chunk.length; ) at += writeSync(fd, chunk, at);
+        }
+      }
+    } catch (error) {
+      rmSync(partial, { force: true });
+      throw new IsletError("backend_unavailable", `fetching blob ${repo}@${digest} from ${this.host}: ${error instanceof Error ? error.message : String(error)}`);
+    } finally {
+      closeSync(fd);
+    }
+    if (`sha256:${hash.digest("hex")}` !== digest) {
+      rmSync(partial, { force: true });
+      throw new IsletError("invalid_spec", `blob ${digest} does not match its digest`);
+    }
+    renameSync(partial, path);
+  }
+
+  /**
+   * Upload a blob unless the registry has it. Content up to UPLOAD_CHUNK goes in one PUT; larger content in PATCH
+   * chunks of UPLOAD_CHUNK, each read from its Blob when sent, then a closing PUT with the digest.
+   */
+  async putBlob(repo: string, digest: string, content: Content): Promise<void> {
     const head = await this.request(repo, true, `/v2/${repo}/blobs/${digest}`, { method: "HEAD" });
     if (head.ok) return;
     const started = await this.expectOk(await this.request(repo, true, `/v2/${repo}/blobs/uploads/`, { method: "POST" }), `starting upload to ${repo}`);
     await started.body?.cancel();
-    const location = started.headers.get("location");
+    let location = started.headers.get("location");
     if (!location) throw new IsletError("backend_unavailable", `registry ${this.host} returned no upload location`);
+    const size = content instanceof Uint8Array ? content.length : content.size;
+    let body: Content | undefined = content;
+    if (size > UPLOAD_CHUNK) {
+      for (let at = 0; at < size; at += UPLOAD_CHUNK) {
+        const end = Math.min(size, at + UPLOAD_CHUNK);
+        const chunk = content instanceof Uint8Array ? content.subarray(at, end) : content.slice(at, end);
+        const url = new URL(location, `${this.base}/`).toString();
+        const patch = await this.request(repo, true, url, { method: "PATCH", headers: { "content-type": "application/octet-stream", "content-range": `${at}-${end - 1}` }, body: chunk });
+        await (await this.expectOk(patch, `uploading ${digest} to ${repo} (bytes ${at}-${end - 1})`)).body?.cancel();
+        location = patch.headers.get("location") ?? location;
+      }
+      body = undefined;
+    }
     const url = new URL(location, `${this.base}/`);
     url.searchParams.set("digest", digest);
-    const put = await this.request(repo, true, url.toString(), { method: "PUT", headers: { "content-type": "application/octet-stream" }, body: bytes });
+    const put = await this.request(repo, true, url.toString(), { method: "PUT", headers: { "content-type": "application/octet-stream" }, ...(body ? { body } : {}) });
     await (await this.expectOk(put, `uploading ${digest} to ${repo}`)).body?.cancel();
   }
 
@@ -225,10 +302,10 @@ export class Registry {
 
 export interface PulledArtifact {
   top: { bytes: Uint8Array; mediaType: string };
-  parts: { descriptor: Descriptor; bytes: Uint8Array }[];
+  /** Nested manifests in memory; blobs in memory, or Bun.file of the file they went to when pulled with `blobFile`. */
+  parts: { descriptor: Descriptor; bytes: Content }[];
 }
 
-/** Fetch an OCI artifact (or image) by digest with every manifest and blob it references, verifying each. */
 /** How pullArtifact and pushArtifact reach a registry: plain HTTP or not, and the credentials for a host. */
 export interface TransferOptions {
   plainHttp?: boolean;
@@ -240,7 +317,11 @@ const registryFor = (host: string, options: TransferOptions) => {
   return new Registry(host, { ...(options.plainHttp ? { plainHttp: true } : {}), ...(credentials ? { credentials } : {}) });
 };
 
-export async function pullArtifact(ref: string, digest: string, options: TransferOptions = {}): Promise<PulledArtifact> {
+/**
+ * Fetch an OCI artifact (or image) by digest with every manifest and blob it references, verifying each. With
+ * `blobFile`, each blob streams to the file it names for its digest instead of into memory.
+ */
+export async function pullArtifact(ref: string, digest: string, options: TransferOptions = {}, blobFile?: (digest: string) => string): Promise<PulledArtifact> {
   const { host, repo } = splitRepository(parseImageRef(ref).repository);
   const registry = registryFor(host, options);
   const top = await registry.getManifest(repo, digest);
@@ -260,6 +341,12 @@ export async function pullArtifact(ref: string, digest: string, options: Transfe
     for (const child of blobs) {
       if (seen.has(child.digest)) continue;
       seen.add(child.digest);
+      if (blobFile) {
+        const path = blobFile(child.digest);
+        await registry.getBlobToFile(repo, child.digest, path);
+        parts.push({ descriptor: child, bytes: Bun.file(path) });
+        continue;
+      }
       const blob = await registry.getBlob(repo, child.digest);
       if (`sha256:${sha256Bytes(blob)}` !== child.digest) throw new IsletError("invalid_spec", `blob ${child.digest} does not match its digest`);
       parts.push({ descriptor: child, bytes: blob });
@@ -273,14 +360,14 @@ export async function pullArtifact(ref: string, digest: string, options: Transfe
 export async function pushArtifact(
   target: string,
   tag: string,
-  artifact: { top: { bytes: Uint8Array; mediaType: string }; parts: { descriptor: Descriptor; bytes: Uint8Array }[] },
+  artifact: { top: { bytes: Uint8Array; mediaType: string }; parts: { descriptor: Descriptor; bytes: Content }[] },
   options: TransferOptions = {},
 ): Promise<void> {
   const { host, repo } = splitRepository(target);
   const registry = registryFor(host, options);
   for (const part of artifact.parts) if (!isManifestType(part.descriptor.mediaType)) await registry.putBlob(repo, part.descriptor.digest, part.bytes);
   for (const part of [...artifact.parts].reverse()) {
-    if (isManifestType(part.descriptor.mediaType)) await registry.putManifest(repo, part.descriptor.digest, part.bytes, part.descriptor.mediaType);
+    if (isManifestType(part.descriptor.mediaType)) await registry.putManifest(repo, part.descriptor.digest, await bytesOf(part.bytes), part.descriptor.mediaType);
   }
   await registry.putManifest(repo, tag, artifact.top.bytes, artifact.top.mediaType);
 }

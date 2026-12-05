@@ -5,7 +5,7 @@ import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
 import { parseManifest, type ReleaseArtifact } from "../../apps/cli/src/supply/manifest.ts";
-import { children, pushArtifact, registryCredentials, splitRepository, walkGraph } from "../../apps/cli/src/supply/oci.ts";
+import { children, contentAt, pushArtifact, registryCredentials, splitRepository, walkGraph, type Content } from "../../apps/cli/src/supply/oci.ts";
 import { ISLET_VERSION } from "../../packages/telemetry/src/tracing.ts";
 import { tarArchive, type TarEntry } from "../image/build.ts";
 
@@ -38,16 +38,16 @@ export const HELM = {
   manifest: "application/vnd.oci.image.manifest.v1+json",
 };
 
-interface Part {
+interface Part<B extends Content = Content> {
   descriptor: { digest: string; mediaType: string; size: number };
-  bytes: Uint8Array;
+  bytes: B;
 }
-export interface Artifact {
+export interface Artifact<B extends Content = Content> {
   top: { bytes: Uint8Array; mediaType: string };
   digest: string;
-  parts: Part[];
+  parts: Part<B>[];
 }
-const part = (mediaType: string, bytes: Uint8Array): Part => ({ descriptor: { digest: `sha256:${sha256(bytes)}`, mediaType, size: bytes.length }, bytes });
+const part = (mediaType: string, bytes: Uint8Array): Part<Uint8Array> => ({ descriptor: { digest: `sha256:${sha256(bytes)}`, mediaType, size: bytes.length }, bytes });
 
 /** .helmignore's patterns, the few forms the chart uses: `name`, `*.ext`, `dir/`. */
 function ignored(dir: string): (path: string, isDir: boolean) => boolean {
@@ -116,7 +116,7 @@ export function packChart(dir: string, version: string, epoch: number): { tgz: U
 }
 
 /** A chart archive as Helm's OCI artifact: a manifest with the chart's metadata as config and the archive as its layer. */
-export function chartArtifact(tgz: Uint8Array, chart: ChartYaml): Artifact {
+export function chartArtifact(tgz: Uint8Array, chart: ChartYaml): Artifact<Uint8Array> {
   const config = part(HELM.config, json({ name: chart.name, version: chart.version, appVersion: chart.appVersion, apiVersion: chart.apiVersion }));
   const layer = part(HELM.chart, tgz);
   const manifest = json({ schemaVersion: 2, mediaType: HELM.manifest, config: config.descriptor, layers: [layer.descriptor], annotations: { "org.opencontainers.image.title": chart.name, "org.opencontainers.image.version": chart.version } });
@@ -127,22 +127,20 @@ export function chartArtifact(tgz: Uint8Array, chart: ChartYaml): Artifact {
 export function layoutArtifact(dir: string): Artifact {
   const index = JSON.parse(readFileSync(join(dir, "index.json"), "utf8")) as { manifests: { digest: string; mediaType: string }[] };
   const top = index.manifests[0]!;
-  const read = (digest: string) => {
-    const path = join(dir, "blobs", "sha256", digest.slice(7));
-    return existsSync(path) ? new Uint8Array(readFileSync(path)) : undefined;
-  };
-  const reached = walkGraph(top.digest, read, false);
+  const file = (digest: string) => join(dir, "blobs", "sha256", digest.slice(7));
+  const reached = walkGraph(top.digest, file, false);
   const types = new Map<string, string>();
   const note = (bytes: Uint8Array) => {
     const { manifests, blobs } = children(bytes);
     for (const d of [...manifests, ...blobs]) {
       types.set(d.digest, d.mediaType);
-      if (manifests.includes(d)) note(read(d.digest)!);
+      if (manifests.includes(d)) note(new Uint8Array(readFileSync(file(d.digest))));
     }
   };
-  const topBytes = read(top.digest)!;
+  const topBytes = new Uint8Array(readFileSync(file(top.digest)));
   note(topBytes);
-  const parts = [...reached].filter((d) => d !== top.digest).map((d) => part(types.get(d)!, read(d)!));
+  // Layers stay on disk (Bun.file) and are read a chunk at a time when pushed.
+  const parts = [...reached].filter((d) => d !== top.digest).map((d) => ({ descriptor: { digest: d, mediaType: types.get(d)!, size: statSync(file(d)).size }, bytes: contentAt(file(d), types.get(d)!) }));
   return { top: { bytes: topBytes, mediaType: top.mediaType }, digest: top.digest, parts };
 }
 

@@ -262,9 +262,10 @@ describe.skipIf(!dockerAvailable)("mirror and import of images and OCI artifacts
     const lockedTarget = `${lockedRegistry}/inside`;
     const anonymous = await cli(["airgap", "import", bundle, "--registry", lockedTarget], { env: noDocker });
     expect(anonymous.code).toBe(4);
-    expect(anonymous.err).toMatch(/asks for a user name and password: set ISLET_REGISTRY_USERNAME and ISLET_REGISTRY_PASSWORD/);
+    expect(anonymous.err).toMatch(/asks for a user name and password: for the registry a command pushes to, set ISLET_REGISTRY_USERNAME and ISLET_REGISTRY_PASSWORD/);
     const wrong = await cli(["airgap", "import", bundle, "--registry", lockedTarget], { env: { ...noDocker, ISLET_REGISTRY_USERNAME: "ada", ISLET_REGISTRY_PASSWORD: `${password}-wrong` } });
     expect(wrong.code).not.toBe(0);
+    expect(wrong.err).toContain("the registry refused these credentials");
     expect(`${wrong.out}${wrong.err}`).not.toContain(`${password}-wrong`);
     const signedIn = await cli(["airgap", "import", bundle, "--registry", lockedTarget, "--json"], { env: { ...noDocker, ISLET_REGISTRY_USERNAME: "ada", ISLET_REGISTRY_PASSWORD: password } });
     expect(signedIn.err).not.toMatch(/error/);

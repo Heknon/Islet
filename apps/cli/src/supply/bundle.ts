@@ -21,7 +21,7 @@ import {
   type ReleaseArtifact,
   type ReleaseManifest,
 } from "./manifest.ts";
-import { children, hexOf, isManifestType, pullArtifact, pushArtifact, registryCredentials, splitRepository, walkGraph, type TransferOptions } from "./oci.ts";
+import { children, contentAt, hexOf, isManifestType, pullArtifact, pushArtifact, registryCredentials, splitRepository, walkGraph, type Content, type TransferOptions } from "./oci.ts";
 
 const tool = (ctx: Ctx) => ctx.env.ISLET_NPM ?? "npm";
 
@@ -62,11 +62,7 @@ export async function verifyImageTar(tarPath: string, digest: string, scratch: s
     if (!existsSync(join(dir, "index.json"))) throw notPinned;
     const index = JSON.parse(readFileSync(join(dir, "index.json"), "utf8")) as { manifests?: { digest?: string }[] };
     if (!index.manifests?.length || index.manifests.some((m) => m.digest !== digest)) throw notPinned;
-    const read = (d: string) => {
-      const path = join(dir, blobPath(hexOf(d)));
-      return existsSync(path) ? readFileSync(path) : undefined;
-    };
-    const reached = walkGraph(digest, read, true);
+    const reached = walkGraph(digest, (d) => join(dir, blobPath(hexOf(d))), true);
     for (const file of listFiles(dir)) {
       if (!file.startsWith("blobs/")) continue;
       if (!reached.has(`sha256:${basename(file)}`)) throw new IsletError("invalid_spec", `the saved image contains ${file}, which ${digest} does not reference`);
@@ -98,14 +94,15 @@ async function pushSavedImage(tarPath: string, digest: string, target: string, t
       return existsSync(path) ? readFileSync(path) : undefined;
     };
     const parts = (top: Uint8Array) => {
-      const out: { descriptor: { digest: string; size: number; mediaType: string }; bytes: Uint8Array }[] = [];
+      const out: { descriptor: { digest: string; size: number; mediaType: string }; bytes: Content }[] = [];
       const visit = (bytes: Uint8Array) => {
         const { manifests, blobs } = children(bytes);
         for (const child of [...manifests, ...blobs]) {
-          const childBytes = read(child.digest);
-          if (!childBytes || out.some((p) => p.descriptor.digest === child.digest)) continue;
-          out.push({ descriptor: child, bytes: childBytes });
-          if (isManifestType(child.mediaType)) visit(childBytes);
+          const path = join(dir, blobPath(hexOf(child.digest)));
+          if (!existsSync(path) || out.some((p) => p.descriptor.digest === child.digest)) continue;
+          const content = contentAt(path, child.mediaType);
+          out.push({ descriptor: child, bytes: content });
+          if (content instanceof Uint8Array) visit(content);
         }
       };
       visit(top);
@@ -153,10 +150,11 @@ async function mirrorArtifact(artifact: ReleaseArtifact, { ctx, work, transfer }
     // Images and OCI artifacts both come from the registry API, every platform of an image included, with each
     // manifest and blob checked against its digest: no Docker on this side or the other.
     if (artifact.kind === "image" || artifact.kind === "oci-artifact") {
-      const pulled = await pullArtifact(artifact.ref, artifact.digest, transfer);
+      // Blobs stream to their files in the bundle as they arrive; manifests are written here.
+      const pulled = await pullArtifact(artifact.ref, artifact.digest, transfer, (digest) => join(work, blobPath(hexOf(digest))));
       const hex = hexOf(artifact.digest);
       writeFileSync(join(work, blobPath(hex)), pulled.top.bytes);
-      for (const part of pulled.parts) writeFileSync(join(work, blobPath(hexOf(part.descriptor.digest))), part.bytes);
+      for (const part of pulled.parts) if (part.bytes instanceof Uint8Array) writeFileSync(join(work, blobPath(hexOf(part.descriptor.digest))), part.bytes);
       return { ...base, blob: blobPath(hex), sha256: hex, size: pulled.top.bytes.length, parts: pulled.parts.map((p) => p.descriptor) };
     }
     if (artifact.kind === "npm") {
@@ -177,7 +175,7 @@ async function mirrorArtifact(artifact: ReleaseArtifact, { ctx, work, transfer }
         throw new IsletError("backend_unavailable", `cannot download ${artifact.ref}: ${error instanceof Error ? error.message : String(error)}`);
       });
       if (!response.ok) throw new IsletError("backend_unavailable", `downloading ${artifact.ref} returned HTTP ${response.status}`);
-      writeFileSync(path, new Uint8Array(await response.arrayBuffer()));
+      await Bun.write(path, response);
     }
     const hex = await sha256File(path);
     if (`sha256:${hex}` !== artifact.digest) throw mismatch(artifact, hex);
@@ -258,11 +256,7 @@ export async function verifyBundle(work: string, manifest: ReleaseManifest, inde
           // A bundle from a mirror that saved images with docker save.
           await verifyImageTar(path, artifact.digest, scratch);
         } else {
-          const read = (d: string) => {
-            const p = join(work, blobPath(hexOf(d)));
-            return existsSync(p) ? readFileSync(p) : undefined;
-          };
-          const reached = walkGraph(artifact.digest, read, false);
+          const reached = walkGraph(artifact.digest, (d) => join(work, blobPath(hexOf(d))), false);
           reached.delete(artifact.digest);
           const listed = new Set((entry.parts ?? []).map((p) => p.digest));
           if (listed.size !== reached.size || [...reached].some((d) => !listed.has(d))) {
@@ -349,7 +343,7 @@ export async function importBundle(argv: string[], ctx: Ctx): Promise<number> {
         const read = (digest: string) => readFileSync(join(work, blobPath(hexOf(digest))));
         const top = read(artifact.digest);
         const topType = (JSON.parse(top.toString("utf8")) as { mediaType?: string }).mediaType ?? "application/vnd.oci.image.manifest.v1+json";
-        const parts = (entry.parts ?? []).map((descriptor) => ({ descriptor, bytes: read(descriptor.digest) }));
+        const parts = (entry.parts ?? []).map((descriptor) => ({ descriptor, bytes: contentAt(join(work, blobPath(hexOf(descriptor.digest))), descriptor.mediaType) }));
         await pushArtifact(target, tag, { top: { bytes: top, mediaType: isManifestType(topType) ? topType : "application/vnd.oci.image.manifest.v1+json" }, parts }, transfer);
         result = `pushed ${target}:${tag}`;
       } else if (artifact.kind === "npm" && values["npm-registry"]) {

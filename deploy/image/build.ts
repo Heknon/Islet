@@ -258,10 +258,10 @@ export async function baseBlobs(cache: string, arches: Arch[], transfer: Transfe
   };
   if (indexBytes && complete(indexBytes)) return out;
   out.clear();
-  const pulled = await pullArtifact(`${BASE.ref}@${BASE.digest}`, BASE.digest, transfer);
   mkdirSync(cache, { recursive: true });
+  const pulled = await pullArtifact(`${BASE.ref}@${BASE.digest}`, BASE.digest, transfer, file);
   writeFileSync(file(BASE.digest), pulled.top.bytes);
-  for (const part of pulled.parts) writeFileSync(file(part.descriptor.digest), part.bytes);
+  for (const part of pulled.parts) if (part.bytes instanceof Uint8Array) writeFileSync(file(part.descriptor.digest), part.bytes);
   if (!complete(pulled.top.bytes)) throw new Error("the base image is incomplete after pulling it");
   return out;
 }
