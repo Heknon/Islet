@@ -14,7 +14,7 @@ import type { ProviderPermission } from "@islet/protocol";
  */
 export const PERMISSIONS = [
   { name: "pods", need: "required", scope: "namespace", group: "", resource: "pods", verbs: ["create", "get", "list", "patch", "delete"], why: "Each environment is a pod: created, watched, and deleted to pause it." },
-  { name: "pods/exec", need: "required", scope: "namespace", group: "", resource: "pods", subresource: "exec", verbs: ["create"], why: "Hands a warm pod its inputs and reads its bootstrap state." },
+  { name: "pods/exec", need: "required", scope: "namespace", group: "", resource: "pods", subresource: "exec", verbs: ["create", "get"], why: "Hands a warm pod its inputs and reads its bootstrap state. The exec runs over a WebSocket, which Kubernetes authorizes as get (create too, from 1.31 on some clusters)." },
   {
     name: "persistentvolumeclaims",
     need: "required",

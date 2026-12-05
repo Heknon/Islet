@@ -1,0 +1,118 @@
+{{- if .Values.postgres.bundled.enabled }}
+{{- $keys := include "islet.keysSecret" . }}
+# FOR EVALUATION ONLY, NOT FOR PRODUCTION: one Postgres pod with one volume, no backups, no replication, no failover.
+# Production points database.url or database.existingSecret at a managed or operated Postgres.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "islet.fullname" . }}-postgres
+  labels:
+    app.kubernetes.io/name: islet-postgres
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  selector:
+    app.kubernetes.io/name: islet-postgres
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - { name: postgres, port: 5432, targetPort: postgres }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "islet.fullname" . }}-postgres
+  labels:
+    app.kubernetes.io/name: islet-postgres
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  serviceName: {{ include "islet.fullname" . }}-postgres
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: islet-postgres
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: islet-postgres
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 999
+        runAsGroup: 999
+        fsGroup: 999
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: postgres
+          image: {{ .Values.postgres.bundled.image }}
+          env:
+            - name: POSTGRES_USER
+              value: islet
+            - name: POSTGRES_DB
+              value: islet
+            - name: POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.postgres.bundled.passwordKey }} }
+            - name: PGDATA
+              value: /var/lib/postgresql/data/pgdata
+          ports:
+            - { name: postgres, containerPort: 5432 }
+          readinessProbe:
+            exec:
+              command: ["pg_isready", "-U", "islet", "-d", "islet", "-h", "127.0.0.1"]
+            periodSeconds: 5
+          resources:
+            {{- toYaml .Values.postgres.bundled.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - { name: data, mountPath: /var/lib/postgresql/data }
+            - { name: run, mountPath: /var/run/postgresql }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.postgres.bundled.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.postgres.bundled.storage }}
+{{- if .Values.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "islet.fullname" . }}-postgres
+  labels:
+    app.kubernetes.io/name: islet-postgres
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: islet-postgres
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "islet.selectorLabels" . | nindent 14 }}
+      ports:
+        - { port: 5432, protocol: TCP }
+{{- end }}
+{{- end }}

@@ -1,0 +1,18 @@
+apiVersion: v2
+name: islet
+description: The Islet control plane (API, console, docs, gateway and background jobs) as one Deployment, pointed at Postgres and an object store.
+type: application
+version: 0.1.0
+appVersion: "0.1.0"
+home: https://github.com/heknon/islet
+sources:
+  - https://github.com/heknon/islet
+kubeVersion: ">=1.30.0-0"
+dependencies:
+  # The in-cluster Kubernetes provider's RBAC, generated from providers/kubernetes/src/access.ts. Off unless
+  # kubernetesProvider.enabled; its values are under `kubernetes:` in values.yaml.
+  - name: islet-kubernetes
+    alias: kubernetes
+    version: 0.1.0
+    repository: file://../islet-kubernetes
+    condition: kubernetesProvider.enabled

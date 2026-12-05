@@ -1,0 +1,124 @@
+{{- if .Values.minio.bundled.enabled }}
+{{- $keys := include "islet.keysSecret" . }}
+# FOR EVALUATION AND SMALL INSTALLS, NOT FOR PRODUCTION: one MinIO pod with one volume, no replication, no backups.
+# It holds snapshots (snapshots go to its bucket on their own). Production uses cloud S3 or the MinIO operator.
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "islet.fullname" . }}-minio
+  labels:
+    app.kubernetes.io/name: islet-minio
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  selector:
+    app.kubernetes.io/name: islet-minio
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  ports:
+    - { name: s3, port: 9000, targetPort: s3 }
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: {{ include "islet.fullname" . }}-minio
+  labels:
+    app.kubernetes.io/name: islet-minio
+    app.kubernetes.io/instance: {{ .Release.Name }}
+    app.kubernetes.io/managed-by: {{ .Release.Service }}
+spec:
+  serviceName: {{ include "islet.fullname" . }}-minio
+  replicas: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: islet-minio
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: islet-minio
+        app.kubernetes.io/instance: {{ .Release.Name }}
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1001
+        runAsGroup: 1001
+        fsGroup: 1001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: minio
+          image: {{ .Values.minio.bundled.image }}
+          env:
+            - name: MINIO_ROOT_USER
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.minio.bundled.rootUserKey }} }
+            - name: MINIO_ROOT_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.minio.bundled.rootPasswordKey }} }
+            # Made at every start if missing.
+            - name: MINIO_DEFAULT_BUCKETS
+              value: {{ .Values.minio.bundled.bucket | quote }}
+            - name: MINIO_BROWSER
+              value: "off"
+          ports:
+            - { name: s3, containerPort: 9000 }
+          readinessProbe:
+            httpGet: { path: /minio/health/ready, port: s3 }
+            periodSeconds: 5
+          livenessProbe:
+            httpGet: { path: /minio/health/live, port: s3 }
+            periodSeconds: 10
+            failureThreshold: 6
+          resources:
+            {{- toYaml .Values.minio.bundled.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - { name: data, mountPath: /bitnami/minio/data }
+            - { name: scratch, mountPath: /opt/bitnami/minio/tmp, subPath: tmp }
+            - { name: scratch, mountPath: /opt/bitnami/minio/conf, subPath: conf }
+            - { name: scratch, mountPath: /.mc, subPath: mc }
+            - { name: scratch, mountPath: /tmp, subPath: system-tmp }
+      volumes:
+        - name: scratch
+          emptyDir: {}
+  volumeClaimTemplates:
+    - metadata:
+        name: data
+      spec:
+        accessModes: [ReadWriteOnce]
+        {{- with .Values.minio.bundled.storageClass }}
+        storageClassName: {{ . }}
+        {{- end }}
+        resources:
+          requests:
+            storage: {{ .Values.minio.bundled.storage }}
+{{- if .Values.networkPolicy.enabled }}
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "islet.fullname" . }}-minio
+  labels:
+    app.kubernetes.io/name: islet-minio
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: islet-minio
+      app.kubernetes.io/instance: {{ .Release.Name }}
+  policyTypes: [Ingress]
+  ingress:
+    # Only the control plane: environments send snapshots through the broker.
+    - from:
+        - podSelector:
+            matchLabels:
+              {{- include "islet.selectorLabels" . | nindent 14 }}
+      ports:
+        - { port: 9000, protocol: TCP }
+{{- end }}
+{{- end }}

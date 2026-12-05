@@ -1,0 +1,6 @@
+dependencies:
+- name: islet-kubernetes
+  repository: file://../islet-kubernetes
+  version: 0.1.0
+digest: sha256:673e8e161cac632951949ae2fca58f81dcceac243c6475589f08d39077665f48
+generated: "2026-12-05T18:56:29.162874048Z"

@@ -22,6 +22,7 @@ These pages are served by every Islet broker at `/docs`, so they work without an
 ## Running Islet for a team
 
 - [Configuration](operations/configuration.md) walks through `broker.yaml`.
+- [Kubernetes](operations/kubernetes.md) runs the control plane with the Helm chart or Terraform.
 - [Telemetry and privacy](operations/telemetry.md) says what Islet logs and what leaves the process.
 - [Backups](operations/backups.md) and [upgrades](operations/upgrades.md) cover the database and the encryption key.
 - [Air-gapped installs](air-gap.md) move a release across the gap and verify every file.

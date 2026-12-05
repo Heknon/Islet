@@ -31,7 +31,7 @@ const ROOT = resolve(import.meta.dir, "..");
 /** AWS's documentation account numbers, zero-filled test ones, and Canonical's public AMI owner. */
 const FAKE_ACCOUNTS = new Set(["123456789012", "111122223333", "444455556666", "000000000000", "000000000001", "000000000002", "099720109477"]);
 /** Bucket names the tests and docs use as examples (and any with "example" in it). */
-const FAKE_BUCKETS = new Set(["bucket", "examplebucket", "snaps", "islet", "doc"]);
+const FAKE_BUCKETS = new Set(["bucket", "examplebucket", "snaps", "islet", "doc", "islet-snapshots"]);
 const fakeBucket = (name: string) => FAKE_BUCKETS.has(name) || name.includes("example") || name.startsWith("my-") || /[…*$<{]|\.\.\./.test(name) || name.endsWith("-");
 
 /**
@@ -48,7 +48,7 @@ const DOMAINS = [
   "npmjs.org", "npmjs.com", "pypi.org", "nodejs.org", "golang.org", "go.dev", "terraform.io", "hashicorp.com", "opentelemetry.io",
   "hetzner.cloud", "hetzner.com", "your-objectstorage.com", "microsoft.com", "microsoftonline.com", "openshift.io", "nvidia.com", "nvcr.io",
   "rancher.io", "pytorch.org", "fly.io", "apache.org", "duke.edu", "openssh.com", "opencode.ai", "anthropic.com", "claude.ai", "cloudflare.com", "letsencrypt.org", "sigstore.dev",
-  "schemastore.org", "containers.dev", "mozilla.org", "ietf.org", "jsdelivr.net", "unpkg.com", "fonts.googleapis.com", "debian.org", "ubuntu.com",
+  "schemastore.org", "coreos.com", "external-secrets.io", "cloudnative-pg.io", "min.io", "containers.dev", "mozilla.org", "ietf.org", "jsdelivr.net", "unpkg.com", "fonts.googleapis.com", "debian.org", "ubuntu.com",
 ];
 const publicHost = (host: string) => DOMAINS.some((domain) => host === domain || host.endsWith(`.${domain}`));
 

@@ -1,6 +1,6 @@
 # Upgrades
 
-Upgrading Islet means replacing the `islet` binary (or image) the broker, the gateway and the providers run, and rebuilding the bundle environments mount. The database schema migrates itself when the new broker starts.
+Upgrading Islet means replacing the `islet` binary (or image) the broker, the gateway and the providers run, and rebuilding the bundle environments mount. The database schema migrates itself when the new broker starts. On Kubernetes, `helm upgrade` replaces the replicas one at a time with no gap: [Kubernetes](kubernetes.md#upgrades).
 
 Islet is pre-alpha. Read the release notes before each upgrade, since the `islet/1` protocol may still change before 1.0.
 

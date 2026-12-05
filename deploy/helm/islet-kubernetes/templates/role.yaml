@@ -13,10 +13,10 @@ rules:
   - apiGroups: [""]
     resources: ["pods"]
     verbs: ["create", "get", "list", "patch", "delete"]
-  # pods/exec: Hands a warm pod its inputs and reads its bootstrap state.
+  # pods/exec: Hands a warm pod its inputs and reads its bootstrap state. The exec runs over a WebSocket, which Kubernetes authorizes as get (create too, from 1.31 on some clusters).
   - apiGroups: [""]
     resources: ["pods/exec"]
-    verbs: ["create"]
+    verbs: ["create", "get"]
   # persistentvolumeclaims: An environment's data disk, kept while it is paused.
   - apiGroups: [""]
     resources: ["persistentvolumeclaims"]
@@ -51,6 +51,7 @@ rules:
     resources: ["volumesnapshots"]
     verbs: ["create", "get", "list", "delete"]
   {{- end }}
+{{- if .Values.serviceAccount.create }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -69,3 +70,4 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Values.serviceAccount.name }}
     namespace: {{ include "islet.namespace" . }}
+{{- end }}

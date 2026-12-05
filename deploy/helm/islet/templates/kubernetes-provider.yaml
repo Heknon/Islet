@@ -1,0 +1,37 @@
+{{- if .Values.kubernetesProvider.enabled }}
+# The in-cluster provider runs inside the control plane's pods, as this release's service account. The islet-kubernetes
+# chart (a dependency, values under `kubernetes:`) makes the Role with exactly the access the provider needs in the
+# environments' namespace; these bind it to that account.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: {{ include "islet.fullname" . }}-provider
+  namespace: {{ include "islet.environmentNamespace" . }}
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: {{ .Values.kubernetes.serviceAccount.name }}
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "islet.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- if .Values.kubernetes.permissions.reads }}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: {{ printf "%s-%s-provider-reads" .Release.Namespace (include "islet.fullname" .) | trunc 63 | trimSuffix "-" }}
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: islet-{{ include "islet.environmentNamespace" . }}-{{ .Values.kubernetes.serviceAccount.name }}-reads
+subjects:
+  - kind: ServiceAccount
+    name: {{ include "islet.serviceAccountName" . }}
+    namespace: {{ .Release.Namespace }}
+{{- end }}
+{{- end }}

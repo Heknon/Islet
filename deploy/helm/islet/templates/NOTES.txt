@@ -1,0 +1,21 @@
+Islet {{ .Chart.AppVersion }} is starting as {{ if .Values.autoscaling.enabled }}{{ .Values.autoscaling.minReplicas }}-{{ .Values.autoscaling.maxReplicas }}{{ else }}{{ .Values.replicaCount }}{{ end }} replica(s) in {{ .Release.Namespace }}.
+
+  Console and API: {{ .Values.publicUrl }}
+  Environments:    {{ .Values.gatewayUrl }}
+
+Watch it become ready:
+
+  kubectl rollout status deployment/{{ include "islet.fullname" . }} -n {{ .Release.Namespace }}
+{{- if .Values.postgres.bundled.enabled }}
+
+WARNING: postgres.bundled is for evaluation only. It is one pod with one volume: no backups, no failover.
+Point database.url or database.existingSecret at a Postgres you operate before anyone relies on this instance.
+{{- end }}
+
+Keep a copy of the encryption key from Secret {{ .Values.keys.existingSecret }} apart from your database backups:
+without it, the secrets in the database cannot be read (docs/operations/backups.md).
+{{- if eq .Values.snapshots.store "none" }}
+
+No snapshot store is set (snapshots.store none): if your policy turns snapshots on, set snapshots.store to s3 or
+pvc, or have agents keep them.
+{{- end }}

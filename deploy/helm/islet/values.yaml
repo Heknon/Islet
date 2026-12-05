@@ -1,0 +1,292 @@
+# The Islet control plane: one stateless process (`islet server start`) serving the API, the console, these docs,
+# the gateway and the background jobs, run as one Deployment of N replicas. All state is in Postgres; replicas share
+# the keys in one Secret. docs/operations/kubernetes.md walks through every value below.
+
+image:
+  repository: ghcr.io/heknon/islet
+  # Empty: the chart's appVersion.
+  tag: ""
+  # sha256:… pins the image; it wins over tag. Air-gapped installs set it from the release manifest.
+  digest: ""
+  pullPolicy: IfNotPresent
+imagePullSecrets: []
+
+# Two or more for a rolling update with no gap. Ignored when autoscaling.enabled.
+replicaCount: 2
+
+# A name for this instance, shown in the console and the CLI.
+instanceName: islet
+# Required. Where people, the CLI and agents reach the API, the console and the docs.
+publicUrl: ""
+# Required. Where people reach environments (wss://…). A host name other than publicUrl's: cookies ignore ports.
+gatewayUrl: ""
+# Optional. Routes <envId>--<runtime>.<suffix> to environments (T3 Code needs it). Point a wildcard DNS record and
+# certificate at the gateway.
+gatewayHostSuffix: ""
+# How many proxies in front of the pods append X-Forwarded-For: an ingress controller is 1.
+trustedProxyHops: 1
+
+# Required: an existing Secret with the keys every replica must share. The chart never generates them, so an upgrade,
+# a `helm template`, or a GitOps sync never changes them. Create it once:
+#   kubectl create secret generic islet-keys \
+#     --from-literal=encryption-key="$(openssl rand -base64 32)" \
+#     --from-literal=gateway-secret="$(openssl rand -hex 32)"
+# Back up encryption-key apart from the database (docs/operations/backups.md).
+keys:
+  existingSecret: ""
+  encryptionKeyKey: encryption-key
+  gatewaySecretKey: gateway-secret
+  # A key holding a bearer token for /metrics and /readyz details; empty: /metrics is open on its own port.
+  metricsTokenKey: ""
+
+database:
+  # postgres://user:password@host:5432/islet. The chart puts it in a Secret of its own. Leave empty when
+  # existingSecret is set, or when postgres.bundled.enabled.
+  url: ""
+  # An existing Secret holding the URL under existingSecretKey (e.g. made by external-secrets).
+  existingSecret: ""
+  existingSecretKey: url
+  # Connections each replica's API pool may open.
+  maxConnections: 10
+  # direct, or transaction behind PgBouncer in transaction mode. Migrations need session locks: point the URL at a
+  # session-mode port, or keep direct.
+  pooler: direct
+
+# FOR EVALUATION ONLY, NOT FOR PRODUCTION: a single Postgres pod with one volume, no backups, no failover.
+postgres:
+  bundled:
+    enabled: false
+    # Pinned by digest; the release manifest lists it, so airgap mirror carries it.
+    image: mirror.gcr.io/library/postgres:16.6@sha256:557fea37a744d5f4c8faab304b0a90858b53ab119735a88c131fd19dab802f36
+    # The password, from the keys Secret (keys.existingSecret) under this key. Hex or URL-safe characters only.
+    passwordKey: postgres-password
+    storage: 8Gi
+    storageClass: ""
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 512Mi }
+
+auth:
+  # Operator admins: user ids, or provider:subject for people from an identity provider.
+  admins: []
+  # broker.yaml's auth.providers, as they are (docs/operations/configuration.md#sign-in). Secrets go by name:
+  # clientSecretEnv / bindPasswordEnv naming a variable that secretEnv below sets from a Secret.
+  providers: []
+  #  - kind: oidc
+  #    id: company
+  #    label: Company SSO
+  #    issuer: https://login.acme.example
+  #    clientId: islet
+  #    clientSecretEnv: ISLET_OIDC_SECRET
+  #    cliClientId: islet-cli
+  sessionTtlHours: 12
+
+# Environment variables from Secrets: [{ name, secretName, key }]. For OIDC client secrets, LDAP bind passwords,
+# forge OAuth secrets and anything else broker.yaml names by variable.
+secretEnv: []
+# Plain environment variables: [{ name, value }].
+extraEnv: []
+
+agents:
+  # agent-only: provider credentials live on agents alone; the control plane refuses them in its API and config.
+  # broker: they may also live here (the in-cluster provider below sets this).
+  custody: agent-only
+  # Long polling: an agent's poll is held up to this long. Keep it under your ingress's read timeout.
+  pollWaitSeconds: 25
+  offlineAfterSeconds: 90
+
+# Where environment snapshots go when policy turns snapshots on.
+# FOR EVALUATION AND SMALL INSTALLS, NOT FOR PRODUCTION: a single MinIO pod with one volume for snapshots, no
+# replication, no backups. Enabled, snapshots go to its bucket (snapshots.store is ignored). Production: cloud S3, or
+# the MinIO operator, with snapshots.store s3.
+minio:
+  bundled:
+    enabled: false
+    # Pinned by digest; the release manifest lists it, so airgap mirror carries it.
+    image: mirror.gcr.io/bitnamilegacy/minio:2024.11.7@sha256:81cd091fb9f14b2e9e9bfa6dbc2bf2d46fdd5eafa6c5e7c9213baf4256ff13d6
+    # Root credentials, from the keys Secret (keys.existingSecret) under these keys. The broker signs in with them.
+    rootUserKey: minio-root-user
+    rootPasswordKey: minio-root-password
+    # Made at start if missing.
+    bucket: islet-snapshots
+    storage: 20Gi
+    storageClass: ""
+    resources:
+      requests: { cpu: 100m, memory: 256Mi }
+      limits: { memory: 1Gi }
+
+snapshots:
+  # none: no store of the operator's (snapshots, if policy enables them, need agents' own stores, or a store below).
+  # s3: an S3 API bucket (AWS S3, MinIO, Ceph RGW). pvc: a volume shared by every replica (ReadWriteMany).
+  store: none
+  s3:
+    endpoint: ""
+    bucket: ""
+    region: us-east-1
+    prefix: islet/snapshots/
+    forcePathStyle: true
+    # A Secret with access-key-id and secret-access-key; empty: the pod's own identity (IRSA, workload identity).
+    existingSecret: ""
+    accessKeyIdKey: access-key-id
+    secretAccessKeyKey: secret-access-key
+  pvc:
+    # An existing claim; empty: the chart makes one.
+    existingClaim: ""
+    size: 50Gi
+    storageClass: ""
+    # More than one replica needs ReadWriteMany (NFS, CephFS, EFS); the chart refuses ReadWriteOnce with replicas > 1.
+    accessMode: ReadWriteMany
+
+# The audit trail (who did what). postgres keeps it in the database, where each owner's retention applies; a pod's
+# disk is not kept. Also: { kind: http, url, tokenEnv } and { kind: otlp, endpoint }.
+audit:
+  sinks:
+    - kind: postgres
+
+# Exchange rates for prices in other currencies. ecb (the default) is the one request the broker makes to the internet
+# on its own: www.ecb.europa.eu, at most once a day. Air-gapped: fixed or none (docs/air-gap.md).
+exchangeRates:
+  source: ecb
+  # source: fixed
+  # asOf: "2026-11-28"
+  # perUsd: { EUR: 0.94 }
+
+# Metrics on their own port (9464), never on the API's. Labels carry no user, org, environment or address.
+metrics:
+  enabled: false
+  serviceMonitor:
+    enabled: false
+    interval: 30s
+    labels: {}
+
+# policy.yaml as YAML (docs/operations/configuration.md#templates-policy-and-images). Empty: the permissive default.
+policy: {}
+# Templates by name: devcontainer JSON (as a string or a map). Empty: the built-in default.
+templates: {}
+
+# Any other broker.yaml keys, merged over what the chart renders (images, forges, cost, lifecycle…). It lands in a
+# ConfigMap: never put a secret here; name it by variable and set it with secretEnv.
+config: {}
+
+# The in-cluster Kubernetes provider: environments as pods in a namespace of this cluster, run by the control plane
+# itself (custody broker). Its RBAC comes from the islet-kubernetes chart (values under `kubernetes:`); the chart binds
+# that Role to this release's service account.
+kubernetesProvider:
+  enabled: false
+  # The provider's name in Islet (islet new --provider <name>); it is also the default provider.
+  name: cluster
+  # The environment bundle image environments mount (bun packages/bundle/src/build.ts --image).
+  bundleImage: ghcr.io/heknon/islet-bundle:0.1.0
+  # Where environments reach the control plane's pods, for NetworkPolicy (IPs only): your pod CIDR.
+  brokerEgress: []
+  #  - { cidr: 10.42.0.0/16, ports: [8080, 8081] }
+  # Egress for environments by network profile (NetworkPolicy, IPs only). Templates and the permissive default policy
+  # ask for `open`; narrow it, or add profiles your policy grants (docs/providers/kubernetes.md).
+  networkProfiles:
+    open:
+      egress: ["0.0.0.0/0"]
+  # More of the provider's settings (docs/providers/kubernetes.md): storageClass, restricted, networkProfiles…
+  config: {}
+  # Let environments run in the release's own namespace (kubernetes.namespace.name set to it), which gives the
+  # control plane's account the provider's rights next to its own Secrets. Off: refused.
+  allowReleaseNamespace: false
+kubernetes:
+  namespace:
+    # The namespace environments run in, made by this chart: the control plane's account has rights there and none
+    # in its own namespace. The release's namespace is refused unless kubernetesProvider.allowReleaseNamespace.
+    name: "{{ .Release.Name }}-environments"
+    create: true
+  serviceAccount:
+    # The Role the islet-kubernetes chart makes takes this name; this chart binds it to its own service account,
+    # so the islet-kubernetes chart makes no account of its own.
+    name: islet-environments
+    create: false
+  token:
+    create: false
+  # The provider's optional permissions (the islet-kubernetes chart's own values).
+  permissions:
+    diagnostics: true
+    disks: true
+    reads: true
+
+serviceAccount:
+  create: true
+  name: ""
+  annotations: {}
+
+podAnnotations: {}
+podLabels: {}
+
+resources:
+  requests: { cpu: 250m, memory: 512Mi }
+  limits: { memory: 1Gi }
+
+# On SIGTERM a replica fails /readyz, answers held polls and ends event streams at once, then waits this long for
+# requests in flight. The pod's grace period covers this plus preStopSleepSeconds.
+shutdownGraceSeconds: 20
+# Seconds the pod keeps serving after it is marked terminating, while endpoints and load balancers drop it.
+preStopSleepSeconds: 5
+
+probes:
+  # Startup covers migrations: replicas that start together wait for the one applying them.
+  startup: { periodSeconds: 5, failureThreshold: 120 }
+  liveness: { periodSeconds: 10, failureThreshold: 3, timeoutSeconds: 3 }
+  readiness: { periodSeconds: 5, failureThreshold: 2, timeoutSeconds: 3 }
+
+podDisruptionBudget:
+  enabled: true
+  maxUnavailable: 1
+
+autoscaling:
+  enabled: false
+  minReplicas: 2
+  maxReplicas: 6
+  targetCPUUtilizationPercentage: 70
+
+# Spread replicas across nodes and zones (preferred, so a one-node cluster still schedules).
+topologySpread:
+  enabled: true
+  whenUnsatisfiable: ScheduleAnyway
+nodeSelector: {}
+tolerations: []
+affinity: {}
+priorityClassName: ""
+
+service:
+  type: ClusterIP
+  port: 8080
+  gatewayPort: 8081
+  # With type NodePort or LoadBalancer: fixed node ports (0: Kubernetes picks).
+  nodePort: 0
+  gatewayNodePort: 0
+  annotations: {}
+
+# An Ingress for publicUrl's host and gatewayUrl's (and *.gatewayHostSuffix). WebSockets and event streams stay open
+# for as long as a shell does: raise the controller's read and send timeouts (docs/operations/kubernetes.md).
+ingress:
+  enabled: false
+  className: ""
+  annotations: {}
+  tls: []
+  #  - { secretName: islet-tls, hosts: [islet.example.com, gw.example.com, "*.gw.example.com"] }
+
+# A Gateway API HTTPRoute for the same hosts.
+httpRoute:
+  enabled: false
+  parentRefs: []
+  #  - { name: public, namespace: gateway-system }
+  annotations: {}
+  # Gateway API timeouts (request, backendRequest); empty leaves them to the implementation. Do not set a request
+  # timeout shorter than a shell session: it applies to WebSockets on some implementations.
+  timeouts: {}
+
+networkPolicy:
+  enabled: true
+  # Who may reach the API and gateway ports: NetworkPolicy peers. Empty: anyone (the ports alone are limited).
+  ingressFrom: []
+  # Who may scrape metrics: NetworkPolicy peers. Empty with metrics on: anyone in this namespace.
+  metricsFrom: []
+  # Restrict egress too: DNS, then these rules (Postgres, the object store, your IdP, the Kubernetes API…).
+  egress:
+    restrict: false
+    rules: []

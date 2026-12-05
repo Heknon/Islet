@@ -15,6 +15,7 @@ import {
   type Status,
 } from "@islet/protocol";
 import { randomBytes } from "node:crypto";
+import { connect as tcpConnect } from "node:net";
 import { setTimeout as sleep } from "node:timers/promises";
 import { placementFor, sha256 } from "@islet/core";
 import { boundDiagnostics, defineProvider, startedRuntimes, inputsContext, inputsTelemetry, latest, MAX_LOG_LINES, pauseLevel, refuseUnmet, type Provider } from "@islet/provider-kit";
@@ -686,6 +687,10 @@ export function kubernetesProvider(options: KubernetesProviderOptions): Provider
         await kube.request("PATCH", path, { spec: { ports: desired.spec!.ports, selector } }, MERGE);
       }
       const host = `${objectName(envId)}.${ns}.svc.cluster.local`;
+      // The pod turned Ready a moment ago, or the Service was made just now: the node's proxy rules follow the
+      // endpoints a little later, and until then the Service refuses connections. Inside the cluster, where the
+      // gateway dials from too, wait (briefly) until the control port takes one.
+      if (process.env.KUBERNETES_SERVICE_HOST) await serviceAnswers(host, ports.get(CONTROL_RUNTIME) ?? [...ports.values()][0]!, 15_000);
       return {
         endpoints: [...ports].map(([runtime, port]) => ({
           runtime,
@@ -717,4 +722,20 @@ export function kubernetesProvider(options: KubernetesProviderOptions): Provider
       };
     },
   });
+}
+
+/** Whether a TCP connection to host:port opens within `within` ms, retried while it is refused. */
+async function serviceAnswers(host: string, port: number, within: number): Promise<boolean> {
+  const until = Date.now() + within;
+  for (;;) {
+    const opened = await new Promise<boolean>((resolve) => {
+      const socket = tcpConnect({ host, port, timeout: 2000 });
+      const done = (ok: boolean) => (socket.destroy(), resolve(ok));
+      socket.once("connect", () => done(true));
+      socket.once("timeout", () => done(false));
+      socket.once("error", () => done(false));
+    });
+    if (opened || Date.now() >= until) return opened;
+    await sleep(250);
+  }
 }

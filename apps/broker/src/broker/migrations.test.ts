@@ -1,6 +1,7 @@
 import { PGlite } from "@electric-sql/pglite";
 import { describe, expect, it } from "bun:test";
 import { adaptPglite } from "./db.ts";
+import { notAdditive } from "./migration-guard.ts";
 import { migrate, MIGRATIONS } from "./migrations.ts";
 
 /** The versions from `first` to the newest. */
@@ -231,5 +232,68 @@ describe("network ports", () => {
     await db.query("delete from networks where id = 'net-2'");
     expect((await db.query("select count(*)::int as n from network_ports")).rows).toEqual([{ n: 2 }]);
     await pg.close();
+  });
+});
+
+/**
+ * Replicas roll one at a time (the Helm chart's Deployment, docs/operations/kubernetes.md): the first new broker
+ * migrates at startup while the old ones keep serving on the new schema. That holds only while a migration adds
+ * and never takes away or tightens what older code reads or writes. There is no migration Job to fall back on, so
+ * this is the guard (migration-guard.ts): from version 50 on, every statement must be one of the additive forms.
+ */
+describe("migrations stay additive for rolling updates", () => {
+  /** The versions released before the chart existed, when brokers were stopped for an upgrade. */
+  const BEFORE_ROLLING = 49;
+
+  it("refuses statements that take away or tighten, however they are spelled", () => {
+    for (const statement of [
+      "alter table environments drop column ttl",
+      "alter table environments rename column a to b",
+      "alter table environments rename to envs",
+      "alter table environments alter column name set not null",
+      "alter table environments add column due text not null",
+      "drop table shares",
+      "truncate snapshots",
+      "delete from snapshots where reason = 'pause'",
+      "update environments set state = 'paused'",
+      // The review's six, each missed by keyword patterns.
+      "alter table environments add due text not null",
+      "alter table environments alter name type varchar(8)",
+      "alter table environments alter name set not null",
+      "create unique index environments_name_u on environments (owner, name)",
+      "alter table environments add constraint ttl_positive check (ttl > 0)",
+      "alter table environments add constraint env_owner_fk foreign key (owner) references users (id)",
+      // Comments and case do not hide a statement.
+      "ALTER  TABLE environments /* harmless */ ADD due TEXT\n NOT NULL -- default 'x'",
+      "alter table environments add column a text, drop column b",
+      "grant select on environments to someone",
+    ]) expect(notAdditive([statement]), statement).not.toEqual([]);
+  });
+
+  it("accepts the additive forms", () => {
+    for (const migration of [
+      ["alter table environments add column due text not null default ''"],
+      ["alter table environments add column due_since timestamptz"],
+      ["alter table environments add column wake_retry_at timestamptz, add column wake_retries integer not null default 0"],
+      ["create index environments_due on environments (due_since)"],
+      ["create index concurrently if not exists environments_due on environments (due_since)"],
+      ["create table t (id text primary key, owner text not null)", "create unique index t_owner on t (owner)", "alter table t add constraint c check (id <> '')"],
+      ["alter table environments add column region text", "update environments set region = 'eu' where region is null"],
+      ["create function f() returns int language sql as $$ select 1 $$"],
+      ["insert into settings (k, v) values ('a', 'drop table x')"],
+      ["comment on table environments is 'drop'"],
+    ]) expect(notAdditive(migration), migration.join("; ")).toEqual([]);
+  });
+
+  it("lets a migration marked as contracting through, with its reason", () => {
+    expect(notAdditive(["-- islet:contracts the previous release stopped reading ttl\nalter table environments drop column ttl"])).toEqual([]);
+    // A marker needs a reason a reviewer can read.
+    expect(notAdditive(["-- islet:contracts x\nalter table environments drop column ttl"])).not.toEqual([]);
+  });
+
+  it("holds for every migration after the chart's first release", () => {
+    expect(MIGRATIONS.length).toBeGreaterThanOrEqual(BEFORE_ROLLING);
+    const found = MIGRATIONS.flatMap((statements, index) => (index + 1 > BEFORE_ROLLING ? notAdditive(statements).map((why) => `migration ${index + 1}: ${why}`) : []));
+    expect(found).toEqual([]);
   });
 });

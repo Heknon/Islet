@@ -6,7 +6,7 @@ A team instance reads its settings from one YAML file, `broker.yaml`, and its ru
 islet server start --config /etc/islet/broker.yaml
 ```
 
-Paths in the file are relative to the file. The broker refuses a file with an unknown key, so a typo fails at startup instead of being ignored.
+On Kubernetes, the Helm chart writes this file from its values and keeps the secrets in Secrets: [Kubernetes](kubernetes.md). Paths in the file are relative to the file. The broker refuses a file with an unknown key, so a typo fails at startup instead of being ignored.
 
 ## Addresses
 
@@ -34,7 +34,7 @@ database:
   url: postgres://islet@db.acme.internal:5432/islet
 ```
 
-Postgres holds all of the broker's state. Secrets at rest (credentials, cluster logins, provider tokens and the gateway's signing key) are encrypted with AES-256-GCM under the encryption key. Generate one and set it in the broker's environment, never in a file next to the config:
+Postgres holds all of the broker's state. A starting broker that cannot reach it yet tries again, after 0.5, 1, 2, 4 and then every 8 seconds, for up to `database.connectWaitSeconds` (60; 0 fails at once); a wrong password or a missing database fails at once. Secrets at rest (credentials, cluster logins, provider tokens and the gateway's signing key) are encrypted with AES-256-GCM under the encryption key. Generate one and set it in the broker's environment, never in a file next to the config:
 
 ```sh
 openssl rand -base64 32
@@ -44,7 +44,9 @@ openssl rand -base64 32
 | --- | --- |
 | `ISLET_ENCRYPTION_KEY` | `encryptionKey` |
 | `ISLET_DATABASE_URL` | `database.url` |
+| `ISLET_GATEWAY_SECRET` | `gatewaySecret` |
 | `ISLET_AUTH_PROVIDERS` | `auth.providers`, as a JSON list |
+| `ISLET_AUTH_TOKENS` | `auth.tokens`, as a JSON map |
 | `ISLET_MODE` | `mode`: `self-hosted` (the default) or `cloud` |
 | `ISLET_LOG_LEVEL` | The log level, `info` by default |
 
@@ -128,7 +130,7 @@ gateway:
   listen: { host: 0.0.0.0, port: 8081 }
 ```
 
-With a `gateway` section, `islet server start` runs the gateway in the same process. To run it apart, leave the section out, start the broker with `--no-gateway`, and run `islet gateway start --config gateway.yaml` elsewhere with the same `gatewaySecret`.
+With a `gateway` section, `islet server start` runs the gateway in the same process. `ISLET_GATEWAY_SECRET` in the environment overrides `gatewaySecret`, so the file can leave it out. To run it apart, leave the section out, start the broker with `--no-gateway`, and run `islet gateway start --config gateway.yaml` elsewhere with the same `gatewaySecret`.
 
 ## Snapshots
 
@@ -152,6 +154,15 @@ forges:
 ```
 
 People connect their GitLab and GitHub accounts once, and environments clone as them with fresh tokens on tmpfs. OAuth apps redirect to `<publicUrl>/v1/oauth/callback`; without `oauth`, people paste a personal access token.
+
+## Shutdown
+
+```yaml
+# broker.yaml
+shutdownGraceSeconds: 20
+```
+
+On SIGTERM the broker fails `/readyz`, stops taking connections, answers agents' held polls, ends event streams with a retry hint and closes gateway tunnels, so clients go to another replica at once. Requests in flight get up to `shutdownGraceSeconds` to finish; then the rest are closed. Give your process manager a stop timeout longer than this.
 
 ## Cost, audit and telemetry
 

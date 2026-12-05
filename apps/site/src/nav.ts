@@ -20,7 +20,7 @@ export const NAV: readonly NavSection[] = [
   },
   {
     title: `Run ${BRAND}`,
-    pages: ["operations/configuration.md", "operations/hosted.md", "operations/telemetry.md", "operations/backups.md", "operations/upgrades.md", "air-gap.md", "zone-plugins.md"],
+    pages: ["operations/configuration.md", "operations/kubernetes.md", "operations/hosted.md", "operations/telemetry.md", "operations/backups.md", "operations/upgrades.md", "air-gap.md", "zone-plugins.md"],
   },
   { title: "Reference", pages: ["reference/cli.md", "api/index"] },
 ];

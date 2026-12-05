@@ -1,0 +1,19 @@
+{{- if and (eq .Values.snapshots.store "pvc") (not .Values.snapshots.pvc.existingClaim) }}
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ include "islet.fullname" . }}-snapshots
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+  annotations:
+    # Snapshots outlive an uninstall: delete the claim yourself when you mean to.
+    helm.sh/resource-policy: keep
+spec:
+  accessModes: [{{ .Values.snapshots.pvc.accessMode }}]
+  {{- with .Values.snapshots.pvc.storageClass }}
+  storageClassName: {{ . }}
+  {{- end }}
+  resources:
+    requests:
+      storage: {{ .Values.snapshots.pvc.size }}
+{{- end }}

@@ -1,0 +1,80 @@
+{{- if .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "islet.fullname" . }}
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "islet.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+    {{- if .Values.networkPolicy.egress.restrict }}
+    - Egress
+    {{- end }}
+  ingress:
+    # The API and console, and the gateway: from the ingress controller (or anyone, with ingressFrom empty).
+    - ports:
+        - { port: http, protocol: TCP }
+        - { port: gateway, protocol: TCP }
+      {{- with .Values.networkPolicy.ingressFrom }}
+      from:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+    {{- if and .Values.kubernetesProvider.enabled .Values.networkPolicy.ingressFrom }}
+    # Environments reach the broker (credentials, snapshots) and the gateway, whatever ingressFrom admits.
+    - ports:
+        - { port: http, protocol: TCP }
+        - { port: gateway, protocol: TCP }
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "islet.environmentNamespace" . }}
+    {{- end }}
+    {{- if .Values.metrics.enabled }}
+    - ports:
+        - { port: metrics, protocol: TCP }
+      from:
+        {{- if .Values.networkPolicy.metricsFrom }}
+        {{- toYaml .Values.networkPolicy.metricsFrom | nindent 8 }}
+        {{- else }}
+        - podSelector: {}
+        {{- end }}
+    {{- end }}
+  {{- if .Values.networkPolicy.egress.restrict }}
+  egress:
+    - ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    {{- if .Values.postgres.bundled.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: islet-postgres
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - { port: 5432, protocol: TCP }
+    {{- end }}
+    {{- if .Values.minio.bundled.enabled }}
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: islet-minio
+              app.kubernetes.io/instance: {{ .Release.Name }}
+      ports:
+        - { port: 9000, protocol: TCP }
+    {{- end }}
+    {{- if .Values.kubernetesProvider.enabled }}
+    # The gateway dials environments' pods; the Kubernetes API is yours to add under rules (its address).
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "islet.environmentNamespace" . }}
+    {{- end }}
+    {{- with .Values.networkPolicy.egress.rules }}
+    {{- toYaml . | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}

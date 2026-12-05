@@ -138,29 +138,42 @@ const BUSYBOX = "mirror.gcr.io/library/busybox";
 const BUSYBOX_DIGEST = "sha256:73aaf090f3d85aa34ee199857f03fa3a95c8ede2ffd4cc2cdb5b94e566b11662";
 const docker = (...args: string[]) => spawnSync("docker", args, { encoding: "utf8", timeout: 300_000 });
 const dockerAvailable = docker("info", "--format", "{{.Driver}}").status === 0;
-if (!dockerAvailable) console.warn("skipping docker mirror/import tests: docker is not available");
+if (!dockerAvailable) console.warn("skipping registry mirror/import tests: docker (for the registry:2 containers) is not available");
 
-describe.skipIf(!dockerAvailable)("mirror and import of images and OCI artifacts (docker)", () => {
+/** A registry:2 container on a loopback port; with `htpasswd`, it asks for basic credentials. */
+async function startRegistry(name: string, htpasswd?: string): Promise<string> {
+  const args = ["run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::5000"];
+  if (htpasswd) {
+    const dir = tempDir();
+    writeFileSync(join(dir, "htpasswd"), htpasswd);
+    args.push("-v", `${dir}:/auth:ro`, "-e", "REGISTRY_AUTH=htpasswd", "-e", "REGISTRY_AUTH_HTPASSWD_REALM=islet-test", "-e", "REGISTRY_AUTH_HTPASSWD_PATH=/auth/htpasswd");
+  }
+  const run = docker(...args, "mirror.gcr.io/library/registry:2");
+  if (run.status !== 0) throw new Error(run.stderr);
+  const address = docker("port", name, "5000").stdout.trim().split("\n")[0]!;
+  for (let i = 0; i < 50; i++) {
+    if (await fetch(`http://${address}/v2/`).then((r) => r.status === 200 || r.status === 401, () => false)) break;
+    await new Promise((r) => setTimeout(r, 100));
+  }
+  return address;
+}
+
+describe.skipIf(!dockerAvailable)("mirror and import of images and OCI artifacts over the registry API", () => {
   const name = `islet-test-cli-registry-${process.pid}`;
+  const locked = `islet-test-cli-registry-auth-${process.pid}`;
   let registry = "";
-  const pushedTags: string[] = [];
-  let hadBusybox = true;
+  let lockedRegistry = "";
+  const password = `pw-${sha(String(process.pid)).slice(0, 20)}`;
+  const savedImages: string[] = [];
 
   beforeAll(async () => {
-    hadBusybox = docker("image", "inspect", `${BUSYBOX}@${BUSYBOX_DIGEST}`).status === 0;
-    const run = docker("run", "-d", "--rm", "--name", name, "-p", "127.0.0.1::5000", "mirror.gcr.io/library/registry:2");
-    if (run.status !== 0) throw new Error(run.stderr);
-    registry = docker("port", name, "5000").stdout.trim().split("\n")[0]!;
-    for (let i = 0; i < 50; i++) {
-      if (await fetch(`http://${registry}/v2/`).then((r) => r.ok, () => false)) break;
-      await new Promise((r) => setTimeout(r, 100));
-    }
+    registry = await startRegistry(name);
+    lockedRegistry = await startRegistry(locked, `ada:${await Bun.password.hash(password, { algorithm: "bcrypt", cost: 4 })}\n`);
   }, 120_000);
 
   afterAll(() => {
-    for (const tag of pushedTags) docker("image", "rm", tag);
-    if (!hadBusybox) docker("image", "rm", `${BUSYBOX}@${BUSYBOX_DIGEST}`);
-    docker("rm", "-fv", name);
+    for (const image of savedImages) docker("image", "rm", image);
+    docker("rm", "-fv", name, locked);
   });
 
   async function seedSkill(): Promise<string> {
@@ -185,9 +198,11 @@ describe.skipIf(!dockerAvailable)("mirror and import of images and OCI artifacts
     return `sha256:${sha(manifest)}`;
   }
 
-  const catalog = async () => ((await (await fetch(`http://${registry}/v2/_catalog`)).json()) as { repositories: string[] }).repositories;
+  const catalog = async (at = registry) => ((await (await fetch(`http://${at}/v2/_catalog`)).json()) as { repositories: string[] }).repositories;
+  const manifestDigest = async (at: string, repo: string, tag: string, headers: Record<string, string> = {}) =>
+    (await fetch(`http://${at}/v2/${repo}/manifests/${tag}`, { method: "HEAD", headers: { accept: "application/vnd.oci.image.index.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.oci.image.manifest.v1+json", ...headers } })).headers.get("docker-content-digest");
 
-  it("mirrors by digest, verifies, and pushes into a registry; tampering is refused", async () => {
+  it("mirrors every platform of an image by digest and pushes it by the registry API, without Docker; tampering is refused", async () => {
     const skillDigest = await seedSkill();
     const dir = tempDir();
     const manifest = join(dir, "islet-release.yaml");
@@ -198,56 +213,97 @@ describe.skipIf(!dockerAvailable)("mirror and import of images and OCI artifacts
 `),
     );
     const bundle = join(dir, "bundle.tar");
-    const mirrored = await cli(["airgap", "mirror", manifest, "--out", bundle, "--json"]);
-    // The exit code and stderr first: a mirror that failed (a docker pull under load) prints nothing on stdout,
-    // and parsing that would hide why behind "Unexpected EOF".
+    // No docker on PATH for either command: images go through the registry API.
+    const noDocker = { ...process.env, PATH: "/usr/bin:/bin", ISLET_DOCKER: "/nonexistent/docker" };
+    const mirrored = await cli(["airgap", "mirror", manifest, "--out", bundle, "--json"], { env: noDocker });
     expect({ code: mirrored.code, err: mirrored.err }).toEqual({ code: 0, err: expect.not.stringMatching(/error/) });
-    expect(JSON.parse(mirrored.out)).toMatchObject({ out: bundle, artifacts: [{ name: "busybox", kind: "image" }, { name: "skills/conventions", kind: "oci-artifact" }] });
+    const index = JSON.parse(mirrored.out) as { artifacts: { name: string; kind: string; parts?: { digest: string; mediaType: string }[] }[] };
+    expect(index).toMatchObject({ out: bundle, artifacts: [{ name: "busybox", kind: "image" }, { name: "skills/conventions", kind: "oci-artifact" }] });
+    // Every platform's manifest, not only this machine's.
+    expect(index.artifacts[0]!.parts!.filter((p) => p.mediaType.includes("manifest")).length).toBeGreaterThan(3);
 
-    // tampered image tar (index updated to match): the content no longer hashes to the pinned digest
+    // A flipped byte in one layer, with the index's sha256 for it updated to match: the graph check still refuses it.
     const tampered = repack(bundle, (d) => {
-      const index = JSON.parse(readFileSync(join(d, "index.json"), "utf8"));
-      const entry = index.artifacts[0];
-      const image = tempDir();
-      tar("-xf", join(d, entry.blob), "-C", image);
-      const layers = readdirSync(join(image, "blobs", "sha256")).map((f) => join(image, "blobs", "sha256", f));
-      const biggest = layers.sort((a, b) => readFileSync(b).length - readFileSync(a).length)[0]!;
-      const bytes = readFileSync(biggest);
+      const bundleIndex = JSON.parse(readFileSync(join(d, "index.json"), "utf8"));
+      const layer = bundleIndex.artifacts[0].parts.find((p: { mediaType: string }) => p.mediaType.includes("layer"));
+      const path = join(d, "blobs", "sha256", layer.digest.slice(7));
+      const bytes = readFileSync(path);
       bytes[100] = bytes[100]! ^ 0xff;
-      writeFileSync(biggest, bytes);
-      const repacked = join(tempDir(), "image.tar");
-      tar("-cf", repacked, "-C", image, ...readdirSync(image));
-      const hex = sha(readFileSync(repacked));
-      renameSync(repacked, join(d, "blobs", "sha256", hex));
-      Object.assign(entry, { blob: `blobs/sha256/${hex}`, sha256: hex, size: readFileSync(join(d, "blobs", "sha256", hex)).length });
-      writeFileSync(join(d, "index.json"), JSON.stringify(index));
+      writeFileSync(path, bytes);
     });
-    const refused = await cli(["airgap", "import", tampered, "--registry", `${registry}/islet-test-cli-tampered`]);
+    const refused = await cli(["airgap", "import", tampered, "--registry", `${registry}/islet-test-cli-tampered`], { env: noDocker });
     expect(refused.code).toBe(1);
     expect(refused.err).toMatch(/refused: busybox \(image\): content sha256:\w+ does not match its digest/);
     expect(refused.err).toMatch(/nothing was imported\n$/);
     const flipped = repack(bundle, (d) => {
-      const index = JSON.parse(readFileSync(join(d, "index.json"), "utf8"));
-      const path = join(d, index.artifacts[1].blob);
+      const bundleIndex = JSON.parse(readFileSync(join(d, "index.json"), "utf8"));
+      const path = join(d, bundleIndex.artifacts[1].blob);
       writeFileSync(path, readFileSync(path, "utf8").replace("islet.skill", "islet.evil"));
     });
-    expect((await cli(["airgap", "import", flipped, "--registry", `${registry}/islet-test-cli-tampered`])).err).toMatch(/refused: skills\/conventions \(oci-artifact\): blob hashes to/);
+    expect((await cli(["airgap", "import", flipped, "--registry", `${registry}/islet-test-cli-tampered`], { env: noDocker })).err).toMatch(/refused: skills\/conventions \(oci-artifact\): blob hashes to/);
     expect((await catalog()).filter((r) => r.startsWith("islet-test-cli-tampered"))).toEqual([]);
 
-    const missingRegistry = await cli(["airgap", "import", bundle]);
+    const missingRegistry = await cli(["airgap", "import", bundle], { env: noDocker });
     expect(missingRegistry.err).toMatch(/^error usage: the bundle has 2 image\(s\) or OCI artifact\(s\); pass --registry/);
 
     const target = `${registry}/islet-test-cli-imported`;
-    pushedTags.push(`${target}/busybox:1.36`);
-    const imported = await cli(["airgap", "import", bundle, "--registry", target, "--manifest", manifest]);
+    const imported = await cli(["airgap", "import", bundle, "--registry", target, "--manifest", manifest], { env: noDocker });
     expect(imported.err).not.toMatch(/error/);
     expect(imported.code).toBe(0);
     expect(imported.out).toMatch(new RegExp(`busybox\\s+image\\s+pushed ${target}/busybox:1\\.36`));
     expect(await catalog()).toEqual(expect.arrayContaining(["islet-test-cli-imported/busybox", "islet-test-cli-imported/skills/conventions"]));
-    const skill = await fetch(`http://${target.replace(registry, `${registry}/v2`)}/skills/conventions/manifests/1.0`, { headers: { accept: "application/vnd.oci.image.manifest.v1+json" } });
-    expect(skill.headers.get("docker-content-digest")).toBe(skillDigest);
+    // The same digest inside as outside: the multi-platform index itself was pushed.
+    expect(await manifestDigest(registry, "islet-test-cli-imported/busybox", "1.36")).toBe(BUSYBOX_DIGEST);
+    expect(await manifestDigest(registry, "islet-test-cli-imported/skills/conventions", "1.0")).toBe(skillDigest);
     const tags = (await (await fetch(`http://${registry}/v2/islet-test-cli-imported/busybox/tags/list`)).json()) as { tags: string[] };
     expect(tags.tags).toEqual(["1.36"]);
+
+    // A registry that asks for a password gets ISLET_REGISTRY_USERNAME and _PASSWORD, and nothing prints them.
+    const lockedTarget = `${lockedRegistry}/inside`;
+    const anonymous = await cli(["airgap", "import", bundle, "--registry", lockedTarget], { env: noDocker });
+    expect(anonymous.code).toBe(4);
+    expect(anonymous.err).toMatch(/asks for a user name and password: for the registry a command pushes to, set ISLET_REGISTRY_USERNAME and ISLET_REGISTRY_PASSWORD/);
+    const wrong = await cli(["airgap", "import", bundle, "--registry", lockedTarget], { env: { ...noDocker, ISLET_REGISTRY_USERNAME: "ada", ISLET_REGISTRY_PASSWORD: `${password}-wrong` } });
+    expect(wrong.code).not.toBe(0);
+    expect(wrong.err).toContain("the registry refused these credentials");
+    expect(`${wrong.out}${wrong.err}`).not.toContain(`${password}-wrong`);
+    const signedIn = await cli(["airgap", "import", bundle, "--registry", lockedTarget, "--json"], { env: { ...noDocker, ISLET_REGISTRY_USERNAME: "ada", ISLET_REGISTRY_PASSWORD: password } });
+    expect(signedIn.err).not.toMatch(/error/);
+    expect(signedIn.code).toBe(0);
+    expect(`${signedIn.out}${signedIn.err}`).not.toContain(password);
+    expect(await manifestDigest(lockedRegistry, "inside/busybox", "1.36", { authorization: `Basic ${Buffer.from(`ada:${password}`).toString("base64")}` })).toBe(BUSYBOX_DIGEST);
+  }, 300_000);
+
+  it("still imports a bundle whose image an older mirror saved with docker save, by the registry API", async () => {
+    // An older mirror's image entry: a docker save tar (OCI layout) of the one platform Docker pulled.
+    const pinned = `${BUSYBOX}@${BUSYBOX_DIGEST}`;
+    const had = docker("image", "inspect", pinned).status === 0;
+    if (!had) {
+      expect(docker("pull", "-q", pinned).status).toBe(0);
+      savedImages.push(pinned);
+    }
+    const dir = tempDir();
+    const saved = join(dir, "image.tar");
+    expect(docker("save", "-o", saved, pinned).status).toBe(0);
+    const text = manifestYaml(`  - { name: busybox, kind: image, ref: "${BUSYBOX}:1.36", digest: "${BUSYBOX_DIGEST}" }\n`);
+    const work = join(dir, "bundle");
+    execFileSync("mkdir", ["-p", join(work, "blobs", "sha256")]);
+    const hex = sha(readFileSync(saved));
+    renameSync(saved, join(work, "blobs", "sha256", hex));
+    writeFileSync(join(work, "islet-release.yaml"), text);
+    writeFileSync(
+      join(work, "index.json"),
+      JSON.stringify({ apiVersion: "islet/1", kind: "BundleIndex", version: "0.1.0", manifestSha256: sha(text), artifacts: [{ name: "busybox", kind: "image", ref: `${BUSYBOX}:1.36`, digest: BUSYBOX_DIGEST, blob: `blobs/sha256/${hex}`, sha256: hex, size: readFileSync(join(work, "blobs", "sha256", hex)).length }] }),
+    );
+    const bundle = join(dir, "old.tar");
+    tar("-cf", bundle, "-C", work, "islet-release.yaml", "index.json", "blobs");
+    const target = `${registry}/islet-test-cli-old`;
+    const imported = await cli(["airgap", "import", bundle, "--registry", target], { env: { ...process.env, PATH: "/usr/bin:/bin" } });
+    expect(imported.err).not.toMatch(/error/);
+    expect(imported.code).toBe(0);
+    expect(imported.out).toMatch(new RegExp(`pushed ${target}/busybox:1\\.36`));
+    const digest = await manifestDigest(registry, "islet-test-cli-old/busybox", "1.36");
+    // The index when every platform is there, else this machine's platform manifest, named in the result.
+    expect(digest === BUSYBOX_DIGEST || imported.out.includes(`as ${digest}`)).toBe(true);
   }, 300_000);
 });
-

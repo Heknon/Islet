@@ -1,0 +1,55 @@
+{{- if .Values.ingress.enabled }}
+{{- $public := (urlParse .Values.publicUrl).host | splitList ":" | first }}
+{{- $gateway := (urlParse .Values.gatewayUrl).host | splitList ":" | first }}
+# The console and API at publicUrl's host; environments at gatewayUrl's host and *.gatewayHostSuffix. Shells, `islet
+# run` and previews are WebSockets and event streams that stay open: raise the controller's timeouts (for
+# ingress-nginx, nginx.ingress.kubernetes.io/proxy-read-timeout and proxy-send-timeout: "3600").
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "islet.fullname" . }}
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+  {{- with .Values.ingress.annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . }}
+  {{- end }}
+  {{- with .Values.ingress.tls }}
+  tls:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+  rules:
+    - host: {{ $public | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "islet.fullname" $ }}
+                port: { name: http }
+    - host: {{ $gateway | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "islet.fullname" $ }}
+                port: { name: gateway }
+    {{- if .Values.gatewayHostSuffix }}
+    - host: {{ printf "*.%s" .Values.gatewayHostSuffix | quote }}
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: {{ include "islet.fullname" $ }}
+                port: { name: gateway }
+    {{- end }}
+{{- end }}

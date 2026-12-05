@@ -39,11 +39,11 @@ resource "kubernetes_role_v1" "islet" {
     verbs      = ["create", "get", "list", "patch", "delete"]
   }
 
-  # pods/exec: Hands a warm pod its inputs and reads its bootstrap state.
+  # pods/exec: Hands a warm pod its inputs and reads its bootstrap state. The exec runs over a WebSocket, which Kubernetes authorizes as get (create too, from 1.31 on some clusters).
   rule {
     api_groups = [""]
     resources  = ["pods/exec"]
-    verbs      = ["create"]
+    verbs      = ["create", "get"]
   }
 
   # persistentvolumeclaims: An environment's data disk, kept while it is paused.

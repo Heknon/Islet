@@ -33,15 +33,32 @@ export interface HttpOptions {
    * instead of the platform cutting it. Unset: as long as the client watches.
    */
   streamMaxMs?: number;
+  /**
+   * Aborted when the process starts shutting down (SIGTERM): /readyz answers 503 at once, held agent polls answer
+   * at once (the agent polls again, at another replica), and event streams end with `retry: 1000` so clients
+   * reconnect at once instead of on a cut connection.
+   */
+  drain?: AbortSignal;
+  /** Whether the gateway running in this process still listens (RunningBroker.attachGateway); it fails /readyz. */
+  gateway?: { listening?: () => boolean };
 }
 
-/** Ends an event stream at `maxMs` (HttpOptions.streamMaxMs), telling the client to reconnect at once. */
-function streamDeadline(abort: AbortController, res: ServerResponse, maxMs: number | undefined): void {
-  if (!maxMs) return;
-  const timer = setTimeout(() => {
+/**
+ * Ends an event stream at `maxMs` (HttpOptions.streamMaxMs), or when the process drains (HttpOptions.drain),
+ * telling the client to reconnect at once.
+ */
+function streamDeadline(abort: AbortController, res: ServerResponse, maxMs: number | undefined, drain?: AbortSignal): void {
+  const end = () => {
     if (!res.writableEnded) res.write("retry: 1000\n\n");
     abort.abort();
-  }, maxMs);
+  };
+  if (drain) {
+    if (drain.aborted) return end();
+    drain.addEventListener("abort", end, { once: true });
+    abort.signal.addEventListener("abort", () => drain.removeEventListener("abort", end), { once: true });
+  }
+  if (!maxMs) return;
+  const timer = setTimeout(end, maxMs);
   timer.unref?.();
   abort.signal.addEventListener("abort", () => clearTimeout(timer), { once: true });
 }
@@ -674,10 +691,14 @@ export function createBrokerHandler(broker: Broker, options: HttpOptions) {
       return sendJson(res, 200, rates ? { rates } : {}, { "cache-control": "public, max-age=3600" });
     }
     if (method === "GET" && path === "/readyz") {
+      // A replica shutting down is unready at once, so the load balancer stops sending it requests.
+      if (options.drain?.aborted) return sendJson(res, 503, { ready: false, draining: true, checks: { postgres: "skipped", encryptionKey: "skipped", snapshotStore: "skipped" } });
       // Details (which check, why) only for whoever holds the metrics token; everyone else gets ok or failed.
       const token = broker.metricsToken;
       const detailed = !!token && secretMatches(req.headers.authorization, token);
-      const readiness = await broker.readiness();
+      const checked = await broker.readiness();
+      const gatewayDown = options.gateway?.listening ? !options.gateway.listening() : undefined;
+      const readiness = gatewayDown === undefined ? checked : { ...checked, ready: checked.ready && !gatewayDown, checks: { ...checked.checks, gateway: gatewayDown ? ("failed" as const) : ("ok" as const) } };
       return sendJson(res, readiness.ready ? 200 : 503, detailed ? readiness : { ready: readiness.ready, checks: readiness.checks, ...(readiness.ticks ? { ticks: readiness.ticks } : {}) });
     }
     const tick = TICK_ROUTE.exec(path);
@@ -717,6 +738,13 @@ export function createBrokerHandler(broker: Broker, options: HttpOptions) {
         // A poll the agent gave up on (its connection closed) stops waiting.
         const gone = new AbortController();
         res.once("close", () => gone.abort());
+        // A replica shutting down answers a held poll at once; the agent's next poll reaches another replica.
+        if (options.drain) {
+          const drained = () => gone.abort();
+          if (options.drain.aborted) gone.abort();
+          else options.drain.addEventListener("abort", drained, { once: true });
+          res.once("close", () => options.drain?.removeEventListener("abort", drained));
+        }
         const polled = await broker.agents.poll(agent, body, gone.signal);
         // The agent's gateway's revocations ride on the poll, so the gateway does not ask every few seconds itself.
         const wanted = (body as { revocations?: { after?: string } } | null)?.revocations;
@@ -1045,8 +1073,8 @@ export function createBrokerHandler(broker: Broker, options: HttpOptions) {
       if (method === "GET" && path === "/v1/secrets") return sendJson(res, 200, { items: broker.secrets(user) });
       if (method === "GET" && path === "/v1/network-profiles") return sendJson(res, 200, { items: broker.networkProfiles() });
       if (method === "GET" && path === "/v1/storage-volumes") return sendJson(res, 200, { items: broker.storageVolumes(user) });
-      if (method === "GET" && path === "/v1/environments/events") return streamAll(broker, user, req, res, options.eventPollMs, options.streamMaxMs);
-      if (method === "GET" && path === "/v1/zone-requests/events") return streamApprovals(broker, user, req, res, options.eventPollMs, options.streamMaxMs);
+      if (method === "GET" && path === "/v1/environments/events") return streamAll(broker, user, req, res, options.eventPollMs, options.streamMaxMs, options.drain);
+      if (method === "GET" && path === "/v1/zone-requests/events") return streamApprovals(broker, user, req, res, options.eventPollMs, options.streamMaxMs, options.drain);
       if (method === "POST" && path === "/v1/hello") return sendJson(res, 200, await broker.hello(user, await readJson(req)));
       if (method === "POST" && path === "/v1/specs:preview") return sendJson(res, 200, await broker.previewSpec(user, await readJson(req)));
       if (method === "POST" && path === "/v1/specs:check") return sendJson(res, 200, await broker.checkSpec(user, await readJson(req)));
@@ -1187,7 +1215,7 @@ export function createBrokerHandler(broker: Broker, options: HttpOptions) {
           return answerBounded(res, 200, await broker.bounded(user, { operation: "move", ref: envId, body }, () => broker.move(user, envId, body)));
         }
       if (method === "POST" && action === "takeover") return sendJson(res, 200, await broker.takeover(user, envId));
-        if (method === "GET" && events) return streamEvents(broker, user, envId, req, res, options.eventPollMs, options.streamMaxMs);
+        if (method === "GET" && events) return streamEvents(broker, user, envId, req, res, options.eventPollMs, options.streamMaxMs, options.drain);
         if (method === "GET" && !action) return sendJson(res, 200, (await broker.withCost([await broker.get(user, envId)]))[0]);
         if (method === "PATCH" && !action && !sub) return sendJson(res, 200, await broker.rename(user, envId, await readJson(req)));
         if (method === "DELETE" && !action) {
@@ -1377,14 +1405,16 @@ function costed(broker: Broker, write: (environment: Environment) => void): (env
   };
 }
 
-async function streamEvents(broker: Broker, user: Principal, ref: string, req: IncomingMessage, res: ServerResponse, pollMs?: number, maxMs?: number) {
+async function streamEvents(broker: Broker, user: Principal, ref: string, req: IncomingMessage, res: ServerResponse, pollMs?: number, maxMs?: number, drain?: AbortSignal) {
   // A name resolves once: the stream follows that environment through a rename.
   const { envId } = await broker.get(user, ref);
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+  // The answer starts now, before the first event: a client (and a proxy) knows the stream is open.
+  res.flushHeaders();
   const abort = new AbortController();
   req.on("close", () => abort.abort());
   res.on("close", () => abort.abort());
-  streamDeadline(abort, res, maxMs);
+  streamDeadline(abort, res, maxMs, drain);
   // Clients that do not know `zones` events skip them: SSE consumers read only the events they name.
   await broker.watch(
     user,
@@ -1397,22 +1427,26 @@ async function streamEvents(broker: Broker, user: Principal, ref: string, req: I
   res.end();
 }
 
-async function streamApprovals(broker: Broker, user: Principal, req: IncomingMessage, res: ServerResponse, pollMs?: number, maxMs?: number) {
+async function streamApprovals(broker: Broker, user: Principal, req: IncomingMessage, res: ServerResponse, pollMs?: number, maxMs?: number, drain?: AbortSignal) {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+  // The answer starts now, before the first event: a client (and a proxy) knows the stream is open.
+  res.flushHeaders();
   const abort = new AbortController();
   req.on("close", () => abort.abort());
   res.on("close", () => abort.abort());
-  streamDeadline(abort, res, maxMs);
+  streamDeadline(abort, res, maxMs, drain);
   await broker.watchApprovals(user, (approvals) => res.write(`event: approvals\ndata: ${JSON.stringify(approvals)}\n\n`), abort.signal, pollMs);
   res.end();
 }
 
-async function streamAll(broker: Broker, user: Principal, req: IncomingMessage, res: ServerResponse, pollMs?: number, maxMs?: number) {
+async function streamAll(broker: Broker, user: Principal, req: IncomingMessage, res: ServerResponse, pollMs?: number, maxMs?: number, drain?: AbortSignal) {
   res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache", connection: "keep-alive" });
+  // The answer starts now, before the first event: a client (and a proxy) knows the stream is open.
+  res.flushHeaders();
   const abort = new AbortController();
   req.on("close", () => abort.abort());
   res.on("close", () => abort.abort());
-  streamDeadline(abort, res, maxMs);
+  streamDeadline(abort, res, maxMs, drain);
   await broker.watchAll(user, costed(broker, (environment) => res.write(`event: status\ndata: ${JSON.stringify(environment)}\n\n`)), abort.signal, pollMs);
   res.end();
 }
@@ -1484,14 +1518,63 @@ export function createUpgradeHandler(broker: Broker, options: HttpOptions) {
   };
 }
 
+/** Requests each server is in the middle of, for a graceful close (drainServer). */
+const inFlight = new WeakMap<Server, Set<ServerResponse>>();
+/** Connections each server handed to its upgrade handler (an interactive :run), which closing the server leaves open. */
+const upgraded = new WeakMap<Server, Set<Duplex>>();
+
+/** Keeps the sockets `server` upgrades, so drainServer can end them; call before adding the upgrade handler. */
+export function trackUpgrades(server: Server): void {
+  const open = new Set<Duplex>();
+  upgraded.set(server, open);
+  server.on("upgrade", (_req: IncomingMessage, socket: Duplex) => {
+    open.add(socket);
+    socket.once("close", () => open.delete(socket));
+  });
+}
+
 export function createBrokerServer(broker: Broker, options: HttpOptions): Server {
   const handler = createBrokerHandler(broker, options);
-  const server = createServer((req, res) =>
-    handler(req, res).catch(() => {
+  const open = new Set<ServerResponse>();
+  const server = createServer((req, res) => {
+    open.add(res);
+    res.once("close", () => open.delete(res));
+    // While draining, a kept-alive connection is told to close after this answer, so the client's next request
+    // opens a new connection, which the load balancer sends elsewhere.
+    if (options.drain?.aborted) res.setHeader("connection", "close");
+    return handler(req, res).catch(() => {
       if (!res.headersSent) res.writeHead(500, { "content-type": "application/json" }).end('{"error":{"code":"internal","message":"the request failed","retryable":true}}');
       else res.end();
-    }),
-  );
+    });
+  });
+  inFlight.set(server, open);
+  trackUpgrades(server);
   server.on("upgrade", createUpgradeHandler(broker, options));
   return server;
+}
+
+/**
+ * Closes a server gracefully: it stops accepting connections, closes idle kept-alive ones, waits up to `graceMs`
+ * for the requests in flight to answer and the upgraded connections (trackUpgrades) to finish, and only then cuts
+ * whatever is left. An upgraded connection is a tunnel of the client's own WebSocket frames, so it is ended with a
+ * FIN (the client reconnects, as from the gateway) rather than a frame slipped between them, then destroyed.
+ */
+export async function drainServer(server: Server, graceMs: number): Promise<void> {
+  if (!server.listening) return;
+  const closed = new Promise<void>((resolve) => server.close(() => resolve()));
+  server.closeIdleConnections();
+  const open = inFlight.get(server);
+  const tunnels = upgraded.get(server);
+  const deadline = Date.now() + graceMs;
+  while ((open?.size || tunnels?.size) && Date.now() < deadline) {
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    server.closeIdleConnections();
+  }
+  server.closeAllConnections();
+  for (const socket of tunnels ?? []) socket.end();
+  if (tunnels?.size) await new Promise((resolve) => setTimeout(resolve, 200));
+  for (const socket of tunnels ?? []) socket.destroy();
+  // A connection upgraded on a server nobody tracked keeps close() waiting: the listener is closed already, so
+  // stop waiting after a moment rather than hang the shutdown.
+  await Promise.race([closed, new Promise((resolve) => setTimeout(resolve, 1000).unref())]);
 }

@@ -308,7 +308,8 @@ export type ReadinessState = z.infer<typeof ReadinessState>;
  */
 export const Readiness = z.object({
   ready: z.boolean(),
-  checks: z.object({ postgres: ReadinessState, encryptionKey: ReadinessState, snapshotStore: ReadinessState }),
+  /** `gateway`: the gateway in the same process (`islet server start` with a gateway section) is listening. */
+  checks: z.object({ postgres: ReadinessState, encryptionKey: ReadinessState, snapshotStore: ReadinessState, gateway: ReadinessState.optional() }),
   /**
    * Background jobs (`background.mode`), reported and never failing readiness: `in-process` runs them on timers;
    * in external mode `ok` means a scheduler calls the tick endpoint as often as each job needs, `stale` that some
@@ -319,6 +320,8 @@ export const Readiness = z.object({
    */
   ticks: z.object({ state: z.enum(["in-process", "ok", "stale", "idle", "off"]), stale: z.array(z.string()).optional() }).optional(),
   details: z.record(z.string(), z.object({ ms: z.number(), error: z.string().optional() })).optional(),
+  /** True while this replica shuts down: it answers 503 at once and runs no checks. */
+  draining: z.boolean().optional(),
 });
 export type Readiness = z.infer<typeof Readiness>;
 

@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+/// <reference path="./assets.d.ts" />
+import COMPONENTS_SH from "./components.sh" with { type: "text" };
 import type { ComponentName, IsletCustomizations } from "@islet/protocol";
 
 /** The command that shows a component is in the image. */
@@ -40,5 +41,4 @@ export function neededComponents(islet: Pick<IsletCustomizations, "agents">, run
  * components.sh: POSIX sh, run as `sh -c "$script" islet-components <command> …` in Kubernetes init
  * containers and from the bundle as lib/components.sh (bootstrap), so every place decides alike.
  */
-let script: string | undefined;
-export const componentsScript = () => (script ??= readFileSync(new URL("./components.sh", import.meta.url), "utf8"));
+export const componentsScript = () => COMPONENTS_SH;

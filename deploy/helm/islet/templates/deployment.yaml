@@ -1,0 +1,218 @@
+{{- $keys := include "islet.keysSecret" . -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "islet.fullname" . }}
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+spec:
+  {{- if not .Values.autoscaling.enabled }}
+  replicas: {{ .Values.replicaCount }}
+  {{- end }}
+  revisionHistoryLimit: 5
+  # One new pod at a time, and never fewer ready than asked: the new one migrates (if it must) while the old ones
+  # keep serving on the new schema, since migrations only add (apps/broker/src/broker/migrations.test.ts).
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
+  selector:
+    matchLabels:
+      {{- include "islet.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "islet.selectorLabels" . | nindent 8 }}
+        {{- with .Values.podLabels }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+      annotations:
+        # Every ConfigMap and Secret this chart makes that the pod reads: a change to one rolls the pods.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        checksum/secret: {{ include (print $.Template.BasePath "/secret.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      serviceAccountName: {{ include "islet.serviceAccountName" . }}
+      automountServiceAccountToken: {{ .Values.kubernetesProvider.enabled }}
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      terminationGracePeriodSeconds: {{ add .Values.shutdownGraceSeconds .Values.preStopSleepSeconds 10 }}
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile:
+          type: RuntimeDefault
+      {{- if .Values.topologySpread.enabled }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: {{ .Values.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "islet.selectorLabels" . | nindent 14 }}
+        - maxSkew: 1
+          topologyKey: topology.kubernetes.io/zone
+          whenUnsatisfiable: {{ .Values.topologySpread.whenUnsatisfiable }}
+          labelSelector:
+            matchLabels:
+              {{- include "islet.selectorLabels" . | nindent 14 }}
+      {{- end }}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      containers:
+        - name: islet
+          image: {{ include "islet.image" . }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          args: ["server", "start", "--config", "/etc/islet/broker.yaml"]
+          env:
+            - name: HOME
+              value: /var/lib/islet
+            - name: TMPDIR
+              value: /tmp
+            - name: ISLET_ENCRYPTION_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.keys.encryptionKeyKey }} }
+            - name: ISLET_GATEWAY_SECRET
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.keys.gatewaySecretKey }} }
+            {{- if .Values.keys.metricsTokenKey }}
+            - name: ISLET_METRICS_TOKEN
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.keys.metricsTokenKey }} }
+            {{- end }}
+            {{- if .Values.postgres.bundled.enabled }}
+            - name: ISLET_POSTGRES_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.postgres.bundled.passwordKey }} }
+            - name: ISLET_DATABASE_URL
+              value: postgres://islet:$(ISLET_POSTGRES_PASSWORD)@{{ include "islet.fullname" . }}-postgres:5432/islet
+            {{- else }}
+            - name: ISLET_DATABASE_URL
+              valueFrom:
+                secretKeyRef: { name: {{ include "islet.databaseSecret" . }}, key: {{ include "islet.databaseSecretKey" . }} }
+            {{- end }}
+            {{- if .Values.minio.bundled.enabled }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.minio.bundled.rootUserKey }} }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ $keys }}, key: {{ .Values.minio.bundled.rootPasswordKey }} }
+            {{- else if and (eq .Values.snapshots.store "s3") .Values.snapshots.s3.existingSecret }}
+            - name: AWS_ACCESS_KEY_ID
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.snapshots.s3.existingSecret }}, key: {{ .Values.snapshots.s3.accessKeyIdKey }} }
+            - name: AWS_SECRET_ACCESS_KEY
+              valueFrom:
+                secretKeyRef: { name: {{ .Values.snapshots.s3.existingSecret }}, key: {{ .Values.snapshots.s3.secretAccessKeyKey }} }
+            {{- end }}
+            {{- range .Values.secretEnv }}
+            - name: {{ .name }}
+              valueFrom:
+                secretKeyRef: { name: {{ .secretName }}, key: {{ .key }} }
+            {{- end }}
+            {{- range .Values.extraEnv }}
+            - name: {{ .name }}
+              value: {{ .value | quote }}
+            {{- end }}
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+            - name: gateway
+              containerPort: 8081
+              protocol: TCP
+            {{- if .Values.metrics.enabled }}
+            - name: metrics
+              containerPort: 9464
+              protocol: TCP
+            {{- end }}
+          startupProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: {{ .Values.probes.startup.periodSeconds }}
+            failureThreshold: {{ .Values.probes.startup.failureThreshold }}
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: {{ .Values.probes.liveness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.liveness.failureThreshold }}
+            timeoutSeconds: {{ .Values.probes.liveness.timeoutSeconds }}
+          readinessProbe:
+            httpGet: { path: /readyz, port: http }
+            periodSeconds: {{ .Values.probes.readiness.periodSeconds }}
+            failureThreshold: {{ .Values.probes.readiness.failureThreshold }}
+            timeoutSeconds: {{ .Values.probes.readiness.timeoutSeconds }}
+          {{- if gt (int .Values.preStopSleepSeconds) 0 }}
+          lifecycle:
+            preStop:
+              sleep:
+                seconds: {{ .Values.preStopSleepSeconds }}
+          {{- end }}
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          volumeMounts:
+            - name: config
+              mountPath: /etc/islet
+              readOnly: true
+            {{- if .Values.templates }}
+            - name: templates
+              mountPath: /etc/islet-templates
+              readOnly: true
+            {{- end }}
+            # The console the binary carries is written out here at start, beside generated files; nothing in it
+            # needs to outlive the pod.
+            - name: data
+              mountPath: /var/lib/islet
+            - name: tmp
+              mountPath: /tmp
+            {{- if eq .Values.snapshots.store "pvc" }}
+            - name: snapshots
+              mountPath: /var/lib/islet-snapshots
+            {{- end }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "islet.fullname" . }}
+        {{- if .Values.templates }}
+        - name: templates
+          configMap:
+            name: {{ include "islet.fullname" . }}-templates
+        {{- end }}
+        - name: data
+          emptyDir:
+            sizeLimit: 1Gi
+        - name: tmp
+          emptyDir:
+            sizeLimit: 1Gi
+        {{- if eq .Values.snapshots.store "pvc" }}
+        - name: snapshots
+          persistentVolumeClaim:
+            claimName: {{ .Values.snapshots.pvc.existingClaim | default (printf "%s-snapshots" (include "islet.fullname" .)) }}
+        {{- end }}

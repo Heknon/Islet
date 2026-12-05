@@ -1,0 +1,61 @@
+# A production install: an external Postgres, snapshots in S3, sign-in with your OpenID Connect provider, an
+# ingress-nginx Ingress with TLS, and agents for providers (no credential in the cluster). Create the three Secrets
+# first (docs/operations/kubernetes.md#secrets), then:
+#   helm install islet deploy/helm/islet -n islet -f deploy/helm/islet/examples/production.yaml
+replicaCount: 3
+instanceName: acme
+publicUrl: https://islet.acme.example
+gatewayUrl: wss://gw.acme.example
+gatewayHostSuffix: gw.acme.example
+
+keys:
+  existingSecret: islet-keys
+
+database:
+  existingSecret: islet-database
+  maxConnections: 10
+
+auth:
+  admins: [company:00u1ab2cd3EF4gh5]
+  providers:
+    - kind: oidc
+      id: company
+      label: Acme SSO
+      issuer: https://login.acme.example
+      clientId: islet
+      clientSecretEnv: ISLET_OIDC_SECRET
+      cliClientId: islet-cli
+      requireVerifiedEmail: true
+
+secretEnv:
+  - { name: ISLET_OIDC_SECRET, secretName: islet-oidc, key: client-secret }
+
+snapshots:
+  store: s3
+  s3:
+    endpoint: https://s3.eu-central-1.amazonaws.com
+    region: eu-central-1
+    bucket: example-islet-snapshots
+    existingSecret: islet-s3
+
+metrics:
+  enabled: true
+  serviceMonitor:
+    enabled: true
+
+ingress:
+  enabled: true
+  className: nginx
+  annotations:
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-body-size: 64m
+  tls:
+    - hosts: [islet.acme.example, gw.acme.example, "*.gw.acme.example"]
+      secretName: islet-tls
+
+networkPolicy:
+  ingressFrom:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: ingress-nginx

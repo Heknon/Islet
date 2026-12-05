@@ -126,7 +126,7 @@ import { auditor, auditSinks, type Audited, type AuditEntry, type AuditLog } fro
 import type { Principal } from "./auth.ts";
 import { Images, Templates } from "./catalog.ts";
 import { EnvRateLimiter, Forges } from "./forges.ts";
-import { postgresDb, tracedDb, type Db } from "./db.ts";
+import { postgresDb, postgresFailure, tracedDb, waitForDatabase, type Db } from "./db.ts";
 import { loadSigner, type Signer } from "./keys.ts";
 import type { PasswordBackend } from "./ldap.ts";
 import { Providers } from "./providers.ts";
@@ -427,6 +427,12 @@ export async function createBroker(options: BrokerOptions): Promise<Broker> {
     db = postgresDb(config.database.url, pooler === "transaction" ? { pooler, max: maxConnections ?? 3, probeConnections: 1, lockConnections: 2 } : { ...(maxConnections ? { max: maxConnections } : {}) });
   }
   try {
+    if (!options.db) {
+      const logger = options.logger ?? createLogger({ service: "islet-broker" });
+      await waitForDatabase(db, (config.database.connectWaitSeconds ?? 60) * 1000, (error, delayMs) =>
+        logger.warn("Postgres is not reachable yet; trying again", { ...postgresFailure(error), reason: (error as { code?: string }).code ?? "connection", retryInMs: delayMs }),
+      );
+    }
     const store = await Store.open(tracedDb(db), box, { migrate: config.database.migrate !== false });
     // Kinds' own keys (an AWS user's ExternalId) come from a secret of their own, kept in the database: every
     // replica agrees, and they do not change with the encryption key.

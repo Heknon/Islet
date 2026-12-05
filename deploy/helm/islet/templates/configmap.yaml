@@ -1,0 +1,38 @@
+{{- include "islet.validate" . -}}
+# broker.yaml and the files it names. No secret is ever rendered here: keys, the database URL and credentials come in
+# as environment variables from Secrets.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "islet.fullname" . }}
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+data:
+  broker.yaml: |
+    {{- include "islet.brokerConfig" . | nindent 4 }}
+  {{- if .Values.policy }}
+  policy.yaml: |
+    {{- toYaml .Values.policy | nindent 4 }}
+  {{- end }}
+  {{- if .Values.kubernetesProvider.enabled }}
+  kubernetes.yaml: |
+    {{- include "islet.kubernetesConfig" . | nindent 4 }}
+  {{- end }}
+{{- if .Values.templates }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "islet.fullname" . }}-templates
+  labels:
+    {{- include "islet.labels" . | nindent 4 }}
+data:
+  {{- range $name, $template := .Values.templates }}
+  {{ $name }}.json: |
+    {{- if kindIs "string" $template }}
+    {{- $template | nindent 4 }}
+    {{- else }}
+    {{- toJson $template | nindent 4 }}
+    {{- end }}
+  {{- end }}
+{{- end }}

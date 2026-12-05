@@ -3,10 +3,11 @@ import { createServer, type Server } from "node:http";
 import { isIP, type AddressInfo } from "node:net";
 import type { BrokerConfig, GatewayFileConfig } from "./config.ts";
 import { createBroker, metricsToken, type Broker, type BrokerOptions } from "./broker/broker.ts";
-import { createBrokerServer, listen } from "./broker/http.ts";
+import { createBrokerServer, drainServer, listen } from "./broker/http.ts";
 import { SESSION_COOKIES } from "./broker/accounts.ts";
 import { defaultUiDir, staticHandler } from "./broker/static.ts";
 import { createGateway, type Gateway } from "./gateway/gateway.ts";
+import { gatewayMetrics } from "./broker/metrics.ts";
 import { createLogger, registerSecret, setTelemetryKey, telemetryKeyConfigured, type Logger } from "@islet/telemetry";
 import type { Metrics } from "@islet/telemetry/metrics";
 
@@ -16,6 +17,8 @@ export interface RunningBroker {
   url: string;
   /** The metrics listener's URL, when `telemetry.metrics.listen` is set. */
   metricsUrl?: string;
+  /** Makes /readyz fail while the gateway started in this process (`islet server start`) is not listening. */
+  attachGateway(listening: () => boolean): void;
   close(): Promise<void>;
 }
 
@@ -130,7 +133,11 @@ export async function startBroker(config: BrokerConfig, options: StartBrokerOpti
   const uiDir = config.ui.dir ?? defaultUiDir();
   // Cloud mode shows the public landing page at / to a browser that is not signed in; self-hosted, / is the console.
   const landing = config.mode === "cloud" ? { sessionCookies: SESSION_COOKIES } : undefined;
-  const httpOptions = { eventPollMs, ui: uiDir ? staticHandler(uiDir, landing ? { landing } : {}) : undefined };
+  // Aborted at the start of close(): readiness fails, held polls and event streams end so their clients come back
+  // at once (to another replica), and the servers drain (drainServer).
+  const drain = new AbortController();
+  const gatewayCheck: { listening?: () => boolean } = {};
+  const httpOptions = { eventPollMs, drain: drain.signal, gateway: gatewayCheck, ui: uiDir ? staticHandler(uiDir, landing ? { landing } : {}) : undefined };
   const server = createBrokerServer(broker, httpOptions);
   try {
     await listen(server, config.listen.port, config.listen.host);
@@ -141,12 +148,16 @@ export async function startBroker(config: BrokerConfig, options: StartBrokerOpti
   const extra: Server[] = [];
   let metricsServer: Server | undefined;
   let stopTimers = () => {};
-  const close = async () => {
+  const graceMs = config.shutdownGraceSeconds * 1000;
+  let closing: Promise<void> | undefined;
+  const close = () => (closing ??= closeOnce());
+  const closeOnce = async () => {
+    drain.abort();
     stopTimers();
-    for (const each of [server, ...extra, ...(metricsServer ? [metricsServer] : [])]) {
-      if (!each.listening) continue;
-      each.closeAllConnections();
-      await new Promise<void>((resolve) => each.close(() => resolve()));
+    await Promise.all([server, ...extra].map((each) => drainServer(each, graceMs)));
+    if (metricsServer?.listening) {
+      metricsServer.closeAllConnections();
+      await new Promise<void>((resolve) => metricsServer!.close(() => resolve()));
     }
     await broker.close();
   };
@@ -179,6 +190,7 @@ export async function startBroker(config: BrokerConfig, options: StartBrokerOpti
     server,
     url: urlOf(server, config.listen.host),
     ...(metricsServer && metricsAt ? { metricsUrl: urlOf(metricsServer, metricsAt.host) } : {}),
+    attachGateway: (listening) => void (gatewayCheck.listening = listening),
     close,
   };
 }
@@ -225,7 +237,23 @@ export async function startRegisteredGateway(options: { brokerUrl: string; token
   return { gateway, url: urlOf(gateway.server, options.listen.host), close: () => gateway.close() };
 }
 
-export async function startGateway(config: GatewayFileConfig, overrides: { fetch?: typeof fetch; logger?: Logger; linkCheckMs?: number; previewTunnelMaxMs?: number; upgradeTimeoutMs?: number; linkChannels?: number; revocationCheckMs?: number } = {}): Promise<RunningGateway> {
+export interface StartGatewayOverrides {
+  fetch?: typeof fetch;
+  logger?: Logger;
+  linkCheckMs?: number;
+  previewTunnelMaxMs?: number;
+  upgradeTimeoutMs?: number;
+  linkChannels?: number;
+  revocationCheckMs?: number;
+  /**
+   * The broker's metrics, for a gateway in the broker's process: its instruments go there and are served on the
+   * broker's metrics listener, so the gateway opens no listener of its own on the same port.
+   */
+  brokerMetrics?: Metrics;
+}
+
+export async function startGateway(config: GatewayFileConfig, options: StartGatewayOverrides = {}): Promise<RunningGateway> {
+  const { brokerMetrics, ...overrides } = options;
   const section = config.gateway;
   const logger = overrides.logger ?? createLogger({ service: "islet-gateway" });
   // A gateway in the broker's process uses the broker's key. A gateway of its own uses telemetry.hashKey when set,
@@ -255,6 +283,7 @@ export async function startGateway(config: GatewayFileConfig, overrides: { fetch
     publicUrl: config.gatewayUrl,
     idleTimeoutMs: section.idleTimeoutMinutes * 60_000,
     activityIntervalMs: section.activityIntervalSeconds * 1000,
+    ...(brokerMetrics ? { metrics: gatewayMetrics(undefined, brokerMetrics) } : {}),
     ...overrides,
     logger,
   });
@@ -264,7 +293,7 @@ export async function startGateway(config: GatewayFileConfig, overrides: { fetch
     await gateway.close().catch(() => undefined);
     throw error;
   }
-  const metricsAt = config.telemetry.metrics.listen;
+  const metricsAt = brokerMetrics ? undefined : config.telemetry.metrics.listen;
   let metricsServer: Server | undefined;
   try {
     metricsServer = metricsAt ? await startMetricsListener(gateway.metrics.metrics, metricsAt, token) : undefined;
@@ -273,13 +302,15 @@ export async function startGateway(config: GatewayFileConfig, overrides: { fetch
     await gateway.close().catch(() => undefined);
     throw error;
   }
+  let closing: Promise<void> | undefined;
   return {
     gateway,
     url: urlOf(gateway.server, section.listen.host),
     ...(metricsServer && metricsAt ? { metricsUrl: urlOf(metricsServer, metricsAt.host) } : {}),
-    async close() {
-      if (metricsServer) await new Promise<void>((resolve) => metricsServer!.close(() => resolve()));
-      await gateway.close();
-    },
+    close: () =>
+      (closing ??= (async () => {
+        if (metricsServer) await new Promise<void>((resolve) => metricsServer!.close(() => resolve()));
+        await gateway.close();
+      })()),
   };
 }

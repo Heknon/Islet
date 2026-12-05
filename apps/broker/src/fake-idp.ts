@@ -31,7 +31,8 @@ export interface FakeIdp {
   close(): Promise<void>;
 }
 
-export async function startFakeIdp(options: { clientId: string; clientSecret: string; person: FakeIdpPerson; cliClientId?: string }): Promise<FakeIdp> {
+/** `host`: the address it listens on and names in its issuer (default 127.0.0.1; a node IP for pods to reach it). */
+export async function startFakeIdp(options: { clientId: string; clientSecret: string; person: FakeIdpPerson; cliClientId?: string; host?: string }): Promise<FakeIdp> {
   const { privateKey, publicKey } = await generateKeyPair("ES256");
   const jwk: JWK = { ...(await exportJWK(publicKey)), kid: "k1", alg: "ES256", use: "sig" };
   const codes = new Map<string, { redirectUri: string; challenge: string; nonce: string; expires: number }>();
@@ -90,8 +91,9 @@ export async function startFakeIdp(options: { clientId: string; clientSecret: st
     }
     json(404, { error: "not_found" });
   });
-  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  issuer = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
+  const host = options.host ?? "127.0.0.1";
+  await new Promise<void>((resolve) => server.listen(0, host, resolve));
+  issuer = `http://${host}:${(server.address() as AddressInfo).port}`;
   idp.url = issuer;
   idp.issuer = issuer;
   return idp;

@@ -25,6 +25,8 @@
     "vercel:build": "bun deploy/vercel/build-static.ts",
     "kit:post-deploy": "bun deploy/vercel/post-deploy.ts",
     "build:binaries": "bun apps/cli/src/build.ts",
+    "build:image": "bun deploy/image/build.ts",
+    "release:manifest": "bun deploy/release/manifest.ts",
     "build:local": "bun packages/bundle/src/build.ts && bun apps/cli/src/build.ts"
   },
   "dependencies": {

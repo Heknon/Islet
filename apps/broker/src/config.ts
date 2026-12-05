@@ -448,7 +448,8 @@ export const BrokerConfig = z.strictObject({
    * Postgres. ISLET_DATABASE_URL takes precedence. `pooler: transaction` when the URL goes through a pooler in
    * transaction mode (PgBouncer, Neon's pooled URL): no startup parameters and no session locks (db.ts).
    * `maxConnections` bounds the API's pool (default 10). `migrate: false` applies no migrations at start and refuses
-   * a schema older than this code (functions, whose migrations run before each deploy).
+   * a schema older than this code (functions, whose migrations run before each deploy). `connectWaitSeconds`: how
+   * long a starting broker keeps trying a Postgres it cannot reach yet (default 60; 0 fails at once).
    */
   database: z
     .strictObject({
@@ -456,6 +457,7 @@ export const BrokerConfig = z.strictObject({
       pooler: z.enum(["direct", "transaction"]).optional(),
       maxConnections: z.number().int().min(1).max(100).optional(),
       migrate: z.boolean().optional(),
+      connectWaitSeconds: z.number().int().min(0).max(3600).optional(),
     })
     .default({}),
   /** AES-256-GCM key for secrets at rest. ISLET_ENCRYPTION_KEY takes precedence; without either, `dataDir/credentials.key`. */
@@ -482,6 +484,11 @@ export const BrokerConfig = z.strictObject({
    * right; 0 (default) uses the connection's own address and ignores the header, which a client can forge.
    */
   trustedProxyHops: z.number().int().min(0).max(5).default(0),
+  /**
+   * On SIGTERM the broker stops accepting connections, fails /readyz, answers held agent polls and ends event
+   * streams at once, then waits up to this long for requests in flight before cutting what is left.
+   */
+  shutdownGraceSeconds: z.number().min(0).max(600).default(20),
   /** Browser origins allowed to call the API (harnesses like T3 Code's web app). Bearer auth only, so "*" is safe. */
   corsOrigins: z.array(z.string()).default(["*"]),
   /**
@@ -809,13 +816,19 @@ export function readYaml(path: string): unknown {
   return parseYaml(readFileSync(path, "utf8"));
 }
 
-/** Load broker.yaml; relative paths resolve against the file's directory, and ISLET_DATABASE_URL / ISLET_ENCRYPTION_KEY override the file. */
+/** Load broker.yaml; relative paths resolve against the file's directory, and ISLET_DATABASE_URL / ISLET_ENCRYPTION_KEY / ISLET_GATEWAY_SECRET override the file. */
 export function loadBrokerConfig(path: string, env: NodeJS.ProcessEnv = process.env): BrokerConfig {
-  const config = parseOrThrow(BrokerConfig, readYaml(path), path);
+  // ISLET_GATEWAY_SECRET stands in for gatewaySecret before validation, so a file without one (the Helm chart's,
+  // whose secrets come from a Kubernetes Secret) still loads.
+  const raw = readYaml(path);
+  const file = env.ISLET_GATEWAY_SECRET && raw && typeof raw === "object" ? { ...(raw as Record<string, unknown>), gatewaySecret: env.ISLET_GATEWAY_SECRET } : raw;
+  const config = parseOrThrow(BrokerConfig, file, path);
   const base = dirname(resolve(path));
   const rel = (p: string | undefined) => (p === undefined ? undefined : resolve(base, p));
   const encryptionKey = env.ISLET_ENCRYPTION_KEY ? parseOrThrow(Base64Key, env.ISLET_ENCRYPTION_KEY, "ISLET_ENCRYPTION_KEY") : config.encryptionKey;
   const providers = env.ISLET_AUTH_PROVIDERS ? parseOrThrow(z.array(AuthProviderConfig), JSON.parse(env.ISLET_AUTH_PROVIDERS), "ISLET_AUTH_PROVIDERS") : config.auth.providers;
+  // API tokens from a Secret (a JSON map, as auth.tokens), so broker.yaml can sit in a ConfigMap.
+  const tokens = env.ISLET_AUTH_TOKENS ? parseOrThrow(StaticTokens, JSON.parse(env.ISLET_AUTH_TOKENS), "ISLET_AUTH_TOKENS") : config.auth.tokens;
   return {
     ...config,
     dataDir: resolve(base, config.dataDir),
@@ -826,7 +839,7 @@ export function loadBrokerConfig(path: string, env: NodeJS.ProcessEnv = process.
     audit: { sinks: config.audit.sinks.map((sink) => (sink.kind === "file" && sink.path ? { ...sink, path: resolve(base, sink.path) } : sink)) },
     ...(encryptionKey ? { encryptionKey } : {}),
     // A client secret file is read relative to broker.yaml, like every other path in it.
-    auth: { ...config.auth, providers: providers.map((p) => (p.kind === "oidc" && p.clientSecretFile ? { ...p, clientSecretFile: resolve(base, p.clientSecretFile) } : p)) },
+    auth: { ...config.auth, tokens, providers: providers.map((p) => (p.kind === "oidc" && p.clientSecretFile ? { ...p, clientSecretFile: resolve(base, p.clientSecretFile) } : p)) },
     ...(env.ISLET_MODE ? { mode: parseOrThrow(BrokerConfig.shape.mode, env.ISLET_MODE, "ISLET_MODE") } : {}),
     ui: { ...(config.ui.dir ? { dir: resolve(base, config.ui.dir) } : {}) },
     snapshots: config.snapshots.store.kind === "filesystem" && config.snapshots.store.dir ? { ...config.snapshots, store: { kind: "filesystem", dir: resolve(base, config.snapshots.store.dir) } } : config.snapshots,

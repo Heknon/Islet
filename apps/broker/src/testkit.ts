@@ -64,6 +64,8 @@ export function testConfig(dataDir: string, extra: Record<string, unknown> = {})
     gatewaySecret: GATEWAY_SECRET,
     // Tests read the trail back with readAudit.
     audit: { sinks: [{ kind: "file" }] },
+    // Closing a test broker cuts what it holds at once, as before the drain; drain.test.ts sets its own grace.
+    shutdownGraceSeconds: 0,
     ...extra,
     // Tests never reach the ECB: no exchange rates unless a test sets its own.
     cost: { exchangeRates: { source: "none" }, ...(extra.cost as Record<string, unknown> | undefined) },
