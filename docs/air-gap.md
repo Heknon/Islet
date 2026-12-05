@@ -43,7 +43,7 @@ artifacts:
     digest: sha256:79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f
 ```
 
-`bun run release:manifest --bundle-image <ref>` writes it from a build (`deploy/release/manifest.ts`): the image from `bun run build:image`, the chart packed so the same sources give the same digest, the bundle image at the digest its registry has, the Postgres and MinIO images as the chart's `values.yaml` pins them, and the binaries' digests. The chart's digest above is this checkout's, and the Postgres and MinIO ones are what its `values.yaml` pins (a test checks all three). The image and the binary carry these docs inside them, so theirs are from a build of the commit just before these lines were written, and the bundle image's from one local build. Take every digest from the manifest of the release you install.
+`bun run release:manifest --bundle-image <ref>` writes it from a build (`deploy/release/manifest.ts`): the image from `bun run build:image`, the chart packed so the same sources give the same digest, the bundle image at the digest its registry has, the Postgres and MinIO images as the chart's `values.yaml` pins them, and the binaries' digests. The chart's digest above is this checkout's, and the Postgres and MinIO ones are what its `values.yaml` pins (a test checks all three). The image and the binary carry these docs inside them, so theirs are from a build of the commit before the one that wrote these lines, and the bundle image's from one local build. Take every digest from the manifest of the release you install.
 
 Carry a copy of the manifest across separately, by a channel you trust, so the inside can check the bundle against it and not only against the manifest inside the bundle.
 
