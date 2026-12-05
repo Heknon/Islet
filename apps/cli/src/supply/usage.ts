@@ -13,7 +13,8 @@ manifest, an index of sha256 digests, and the artifacts.
                  the digest
 
   --out <file>   the bundle to write
-  --plain-http   reach registries over plain HTTP (test registries)
+  --plain-http   reach every registry in the manifest over plain HTTP (test
+                 registries); localhost and 127.0.0.1 always are
   --json         print the bundle's index as JSON
 
 A registry that asks for credentials gets them from Docker's config.json
@@ -40,7 +41,8 @@ publish them. Any mismatch exits 1 with nothing imported.
   --manifest <trusted.yaml>   compare with a copy of the manifest carried
                               separately (recommended)
   --verify-only               check, and publish nothing
-  --plain-http                reach registries over plain HTTP
+  --plain-http                reach --registry over plain HTTP; localhost and
+                              127.0.0.1 always are
   --json                      print what was imported as JSON
 
 --registry's host gets ISLET_REGISTRY_USERNAME and ISLET_REGISTRY_PASSWORD

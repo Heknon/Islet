@@ -659,9 +659,9 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     expect(installed.code, installed.err).toBe(0);
     rolledOut(AIO, AIO_NS);
     const snapshot = await allInOneLifecycle("a1");
-    // The archive is in the bundled MinIO's bucket, on its volume.
-    const objects = sh("kubectl", ["-n", AIO_NS, "exec", `${AIO}-islet-minio-0`, "--", "find", "/bitnami/minio/data/islet-snapshots", "-type", "f"]).out;
-    expect(objects, `snapshot ${snapshot.id}`).toContain(snapshot.id);
+    // The archive is in the bundled MinIO's bucket, on its volume (as <bucket>/islet/snapshots/…/<archive>.tar.gz/).
+    const objects = sh("kubectl", ["-n", AIO_NS, "exec", `${AIO}-islet-minio-0`, "--", "find", "/bitnami/minio/data/islet-snapshots", "-path", "*.tar.gz/*"]).out;
+    expect(objects, `snapshot ${snapshot.id}`).toMatch(/islet-snapshots\/islet\/snapshots\/[^/]+\/env-[^/]+\/snap-[^/]+\.tar\.gz\//);
     expect(sh(HELM, ["uninstall", AIO, "-n", AIO_NS, "--wait"]).code).toBe(0);
     await until("the all-in-one release's pods to go", () => (sh("kubectl", ["-n", AIO_NS, "get", "pods", "-l", `app.kubernetes.io/instance=${AIO}`, "-o", "name"]).out.trim() === "" ? true : undefined));
   }, 30 * 60_000);
@@ -698,7 +698,9 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     const noDocker = { ...env, PATH: tools };
     const islet = (...args: string[]) => spawnSync(process.execPath, [CLI, ...args], { cwd: ROOT, encoding: "utf8", env: noDocker, timeout: 30 * 60_000 });
     const bundle = join(dir, "airgap.tar");
-    const mirrored = islet("airgap", "mirror", manifest, "--out", bundle, "--plain-http");
+    // No --plain-http: it would apply to every registry in the manifest, the public ones too; localhost is plain
+    // HTTP anyway.
+    const mirrored = islet("airgap", "mirror", manifest, "--out", bundle);
     expect(mirrored.status, mirrored.stderr).toBe(0);
     // The public registry is gone from here on: only the gap's has anything.
     docker("rm", "-fv", REGISTRIES[0]!);
