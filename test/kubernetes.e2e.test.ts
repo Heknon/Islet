@@ -174,11 +174,11 @@ function allInOne(release: string, overrides: Record<string, unknown>, chart = j
   return sh(HELM, ["install", release, chart, "-n", AIO_NS, "-f", EXAMPLE, "-f", file, "--wait", "--timeout", "15m", ...more]);
 }
 
-/** The /metrics a control-plane pod serves on its metrics port, through kubectl port-forward. */
-async function podMetrics(pod: string): Promise<string> {
-  const forward = spawn("kubectl", ["-n", NS, "port-forward", `pod/${pod}`, ":9464"], { env, stdio: ["ignore", "pipe", "pipe"] });
+/** A GET to a control-plane pod's port, through kubectl port-forward. */
+async function podGet(pod: string, port: number, path: string): Promise<string> {
+  const forward = spawn("kubectl", ["-n", NS, "port-forward", `pod/${pod}`, `:${port}`], { env, stdio: ["ignore", "pipe", "pipe"] });
   try {
-    const port = await new Promise<number>((done, fail) => {
+    const local = await new Promise<number>((done, fail) => {
       let out = "";
       forward.stdout!.on("data", (b: Buffer) => {
         out += b;
@@ -187,7 +187,7 @@ async function podMetrics(pod: string): Promise<string> {
       });
       forward.once("exit", () => fail(new Error(`kubectl port-forward exited: ${out}`)));
     });
-    return await (await fetch(`http://127.0.0.1:${port}/metrics`)).text();
+    return await (await fetch(`http://127.0.0.1:${local}${path}`)).text();
   } finally {
     forward.kill();
   }
@@ -497,9 +497,11 @@ describe.skipIf(!enabled)("the control-plane chart on Kubernetes", () => {
     const ready = (await (await fetch(`${base()}/readyz`)).json()) as { checks: Record<string, string> };
     expect(ready.checks.gateway).toBe("ok");
     const pod = kubectl("get", "pods", "-l", "app.kubernetes.io/instance=islet,app.kubernetes.io/component=control-plane", "-o", "jsonpath={.items[0].metadata.name}").out;
-    const metrics = await podMetrics(pod);
+    // A request to that pod's gateway, so it has a gateway metric to show.
+    await podGet(pod, 8081, "/");
+    const metrics = await podGet(pod, 9464, "/metrics");
     expect(metrics).toContain("islet_http_request_duration_seconds");
-    expect(metrics).toContain("islet_gateway_");
+    expect(metrics).toContain("islet_gateway_request_duration_seconds");
     // The release's service account has the provider's rights in the environments' namespace and none in its own,
     // where its Secrets are.
     const account = `system:serviceaccount:${NS}:${kubectl("get", "deployment", "islet", "-o", "jsonpath={.spec.template.spec.serviceAccountName}").out}`;
