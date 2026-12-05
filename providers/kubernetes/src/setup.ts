@@ -55,7 +55,8 @@ appVersion: "${VERSION}"
   files["values.yaml"] = `# ${NOTICE}
 
 namespace:
-  # The namespace environments run in. Empty: the release's namespace.
+  # The namespace environments run in. Empty: the release's namespace. A template, so a parent chart can name it
+  # after its release ("{{ .Release.Name }}-environments").
   name: ""
   # Create it here (or use helm install --create-namespace).
   create: false
@@ -63,6 +64,8 @@ namespace:
 serviceAccount:
   # The identity Islet signs in as. The Role and its binding take this name too.
   name: islet
+  # Make the account, its RoleBindings and token. Off when a parent chart binds the Role to an account of its own.
+  create: true
 
 # Optional permissions. The required ones are always granted.
 permissions:
@@ -86,7 +89,7 @@ volumeSnapshotClass:
 `;
   files["templates/_helpers.tpl"] = `{{/* ${NOTICE} */}}
 {{- define "islet.namespace" -}}
-{{- default .Release.Namespace .Values.namespace.name -}}
+{{- default .Release.Namespace (tpl .Values.namespace.name .) -}}
 {{- end -}}
 `;
   files["templates/namespace.yaml"] = `{{- if .Values.namespace.create }}
@@ -97,12 +100,14 @@ metadata:
 ${LABELS}
 {{- end }}
 `;
-  files["templates/serviceaccount.yaml"] = `apiVersion: v1
+  files["templates/serviceaccount.yaml"] = `{{- if .Values.serviceAccount.create }}
+apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: {{ .Values.serviceAccount.name }}
   namespace: {{ include "islet.namespace" . }}
 ${LABELS}
+{{- end }}
 `;
   files["templates/role.yaml"] = `# ${NOTICE}
 apiVersion: rbac.authorization.k8s.io/v1
@@ -113,6 +118,7 @@ metadata:
 ${LABELS}
 rules:
 ${helmRules(namespaced)}
+{{- if .Values.serviceAccount.create }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
@@ -128,6 +134,7 @@ subjects:
   - kind: ServiceAccount
     name: {{ .Values.serviceAccount.name }}
     namespace: {{ include "islet.namespace" . }}
+{{- end }}
 `;
   files["templates/clusterrole.yaml"] = `# ${NOTICE}
 {{- if .Values.permissions.reads }}
@@ -138,6 +145,7 @@ metadata:
 ${LABELS}
 rules:
 ${helmRules(clusterWide)}
+{{- if .Values.serviceAccount.create }}
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRoleBinding
@@ -153,8 +161,9 @@ subjects:
     name: {{ .Values.serviceAccount.name }}
     namespace: {{ include "islet.namespace" . }}
 {{- end }}
+{{- end }}
 `;
-  files["templates/token.yaml"] = `{{- if .Values.token.create }}
+  files["templates/token.yaml"] = `{{- if and .Values.serviceAccount.create .Values.token.create }}
 apiVersion: v1
 kind: Secret
 type: kubernetes.io/service-account-token

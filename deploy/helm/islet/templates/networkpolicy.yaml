@@ -23,6 +23,16 @@ spec:
       from:
         {{- toYaml . | nindent 8 }}
       {{- end }}
+    {{- if and .Values.kubernetesProvider.enabled .Values.networkPolicy.ingressFrom }}
+    # Environments reach the broker (credentials, snapshots) and the gateway, whatever ingressFrom admits.
+    - ports:
+        - { port: http, protocol: TCP }
+        - { port: gateway, protocol: TCP }
+      from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: {{ include "islet.environmentNamespace" . }}
+    {{- end }}
     {{- if .Values.metrics.enabled }}
     - ports:
         - { port: metrics, protocol: TCP }

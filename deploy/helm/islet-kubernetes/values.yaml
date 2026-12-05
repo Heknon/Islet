@@ -1,7 +1,8 @@
 # Generated from providers/kubernetes/src/access.ts by `bun run generate`. Do not edit: change the permission list instead.
 
 namespace:
-  # The namespace environments run in. Empty: the release's namespace.
+  # The namespace environments run in. Empty: the release's namespace. A template, so a parent chart can name it
+  # after its release ("{{ .Release.Name }}-environments").
   name: ""
   # Create it here (or use helm install --create-namespace).
   create: false
@@ -9,6 +10,8 @@ namespace:
 serviceAccount:
   # The identity Islet signs in as. The Role and its binding take this name too.
   name: islet
+  # Make the account, its RoleBindings and token. Off when a parent chart binds the Role to an account of its own.
+  create: true
 
 # Optional permissions. The required ones are always granted.
 permissions:

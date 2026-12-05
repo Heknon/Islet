@@ -119,11 +119,12 @@ The broker refuses a `gatewayUrl` on the same host name as `publicUrl`: cookies 
 
 With the defaults, the control plane holds no cloud credential and runs no provider: an [agent](../agent.md) runs them, where the credentials are, and connects out to the control plane. Its environments' shells go through the agent's gateway.
 
-`kubernetesProvider.enabled: true` also runs the [Kubernetes provider](../providers/kubernetes.md) inside the control plane (`agents.custody: broker`), creating environments in the release's namespace (or `kubernetes.namespace.name`). The chart then:
+`kubernetesProvider.enabled: true` also runs the [Kubernetes provider](../providers/kubernetes.md) inside the control plane (`agents.custody: broker`), creating environments in a namespace of their own, `<release>-environments` (`kubernetes.namespace.name`), which the chart makes. The control plane's service account gets the provider's rights there and none in its own namespace, where its Secrets are. The release's own namespace is refused unless `kubernetesProvider.allowReleaseNamespace: true`. The chart then:
 
-- installs the `islet-kubernetes` chart as a dependency, for its Role (and the ClusterRole for storage reads), and binds it to the release's service account;
+- installs the `islet-kubernetes` chart as a dependency, for its Role (and the ClusterRole for storage reads), and binds it to the release's service account; that chart makes no account or token of its own here;
 - mounts the service account's token, which it does not otherwise;
 - renders `kubernetes.yaml` with `bundleImage` and a gateway selector that lets the release's pods, and only them, reach environments;
+- admits the environments' namespace to the API and gateway ports in its NetworkPolicy, whatever `networkPolicy.ingressFrom` says;
 - points environments at the control plane's Service for the broker and the gateway.
 
 Set `kubernetesProvider.brokerEgress` to your pod CIDR with ports 8080 and 8081, since NetworkPolicy matches IPs only. `kubernetesProvider.networkProfiles` sets each network profile's egress; the default `open` profile, which templates and the default policy ask for, allows any address, so narrow it to what your environments need. Shells to these environments go through the control plane's gateway, so any replica can carry one; the CLI reconnects through another if one goes.

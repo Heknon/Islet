@@ -495,6 +495,10 @@
             },
             "additionalProperties": false
           }
+        },
+        "allowReleaseNamespace": {
+          "type": "boolean",
+          "description": "Let environments run in the release's own namespace."
         }
       }
     },

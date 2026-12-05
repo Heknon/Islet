@@ -167,14 +167,20 @@ kubernetesProvider:
       egress: ["0.0.0.0/0"]
   # More of the provider's settings (docs/providers/kubernetes.md): storageClass, restricted, networkProfiles…
   config: {}
+  # Let environments run in the release's own namespace (kubernetes.namespace.name set to it), which gives the
+  # control plane's account the provider's rights next to its own Secrets. Off: refused.
+  allowReleaseNamespace: false
 kubernetes:
   namespace:
-    # The namespace environments run in; empty: this release's namespace.
-    name: ""
-    create: false
+    # The namespace environments run in, made by this chart: the control plane's account has rights there and none
+    # in its own namespace. The release's namespace is refused unless kubernetesProvider.allowReleaseNamespace.
+    name: "{{ .Release.Name }}-environments"
+    create: true
   serviceAccount:
-    # The Role the islet-kubernetes chart makes takes this name; this chart binds it to its own service account.
+    # The Role the islet-kubernetes chart makes takes this name; this chart binds it to its own service account,
+    # so the islet-kubernetes chart makes no account of its own.
     name: islet-environments
+    create: false
   token:
     create: false
   # The provider's optional permissions (the islet-kubernetes chart's own values).

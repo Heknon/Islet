@@ -58,7 +58,7 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- end -}}
 
 {{- define "islet.environmentNamespace" -}}
-{{- default .Release.Namespace .Values.kubernetes.namespace.name -}}
+{{- default .Release.Namespace (tpl .Values.kubernetes.namespace.name .) -}}
 {{- end -}}
 
 {{/* Checks that fail the render with what to change. */}}
@@ -77,6 +77,9 @@ helm.sh/chart: {{ printf "%s-%s" .Chart.Name .Chart.Version }}
 {{- range concat .Values.secretEnv .Values.extraEnv }}{{ if or (eq .name "ISLET_AUTH_PROVIDERS") (eq .name "ISLET_AUTH_TOKENS") }}{{ $envProviders = true }}{{ end }}{{ end -}}
 {{- if and (not .Values.auth.providers) (not $envProviders) -}}
 {{- fail "auth.providers is empty: add an oidc, ldap or password provider so people can sign in (docs/operations/kubernetes.md#sign-in)" -}}
+{{- end -}}
+{{- if and .Values.kubernetesProvider.enabled (eq (include "islet.environmentNamespace" .) .Release.Namespace) (not .Values.kubernetesProvider.allowReleaseNamespace) -}}
+{{- fail "kubernetes.namespace.name is the release's namespace: environments would run where the control plane keeps its Secrets, with the provider's rights. Use a namespace of their own (the default), or set kubernetesProvider.allowReleaseNamespace: true" -}}
 {{- end -}}
 {{- if and (eq .Values.snapshots.store "s3") (or (not .Values.snapshots.s3.endpoint) (not .Values.snapshots.s3.bucket)) -}}
 {{- fail "snapshots.store s3 needs snapshots.s3.endpoint and snapshots.s3.bucket" -}}

@@ -123,7 +123,7 @@ withHelm("the islet chart", () => {
       if (values === EVERYTHING) {
         expect(Object.keys(config.providers)).toEqual(["cluster"]);
         const kube = parseConfig(Bun.YAML.parse(map.data!["kubernetes.yaml"]!));
-        expect(kube.namespace).toBe("islet");
+        expect(kube.namespace).toBe("t-environments");
       }
       // The policy file parses as YAML; the broker validates it at start.
       expect(Bun.YAML.parse(map.data!["policy.yaml"]!)).toBeTruthy();
@@ -169,6 +169,22 @@ withHelm("the islet chart", () => {
     expect(refused({ ...REQUIRED, auth: { providers: [] }, database: { url: "postgres://x" } })).toContain("auth.providers");
     expect(refused({ ...REQUIRED, keys: { existingSecret: "" }, database: { url: "postgres://x" } })).toContain("keys.existingSecret");
     expect(refused({ ...REQUIRED, database: { url: "postgres://x" } })).toBe("");
+  });
+
+  it("runs environments in a namespace of their own, where alone the control plane's account has the provider's rights", () => {
+    const docs = rendered({ ...REQUIRED, database: { existingSecret: "db" }, kubernetesProvider: { enabled: true }, networkPolicy: { ingressFrom: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "ingress-nginx" } } }] } });
+    expect(docs.filter((d) => d.kind === "Namespace").map((d) => d.metadata.name)).toEqual(["t-environments"]);
+    // Every Role and RoleBinding is in the environments' namespace; the islet-kubernetes chart makes no account.
+    for (const d of docs.filter((d) => d.kind === "Role" || d.kind === "RoleBinding")) expect(d.metadata.namespace).toBe("t-environments");
+    expect(docs.filter((d) => d.kind === "ServiceAccount").map((d) => d.metadata.name)).toEqual(["t-islet"]);
+    expect(docs.filter((d) => d.kind === "Secret" && (d as any).type === "kubernetes.io/service-account-token")).toEqual([]);
+    // Environments reach the broker and the gateway whatever ingressFrom admits.
+    const ingress = one(docs, "NetworkPolicy").spec.ingress as { from?: unknown[]; ports: { port: string }[] }[];
+    expect(ingress).toContainEqual({ ports: [{ port: "http", protocol: "TCP" }, { port: "gateway", protocol: "TCP" }], from: [{ namespaceSelector: { matchLabels: { "kubernetes.io/metadata.name": "t-environments" } } }] });
+    // The release's own namespace only when asked for.
+    const own = { ...REQUIRED, database: { existingSecret: "db" }, kubernetesProvider: { enabled: true }, kubernetes: { namespace: { name: "islet", create: false } } };
+    expect(refused(own)).toContain("allowReleaseNamespace");
+    expect(refused({ ...own, kubernetesProvider: { enabled: true, allowReleaseNamespace: true } })).toBe("");
   });
 
   it("refuses a secret anywhere in broker.yaml, which goes in a ConfigMap", () => {
