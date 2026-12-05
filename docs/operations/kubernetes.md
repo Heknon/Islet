@@ -191,7 +191,8 @@ The database and the `islet-keys` Secret are all the state; the pods keep nothin
 ## Sizing and availability
 
 - Two replicas survive one node or one pod going; three with `topologySpread` (on by default, across nodes and zones, `ScheduleAnyway`) survive a zone.
-- Requests per replica are `cpu: 100m, memory: 256Mi`, and the memory limit is `1Gi`. One replica holds one Postgres pool of `database.maxConnections` (10), plus a few connections for jobs and migrations: size Postgres's `max_connections` for the replica count, or put PgBouncer in session mode in front.
+- Each replica requests `cpu: 250m, memory: 512Mi` and is limited to `memory: 1Gi` (`resources`). The bundled Postgres requests `100m, 256Mi` with a `512Mi` limit, the bundled MinIO `100m, 256Mi` with `1Gi` (`postgres.bundled.resources`, `minio.bundled.resources`); their volumes default to 8Gi and 20Gi.
+- Each replica opens at most 28 Postgres connections: its API pool of `database.maxConnections` (10), up to 16 that hold advisory locks for jobs and migrations, and 2 for health probes. Size Postgres's `max_connections` for 28 per replica plus your other clients: the bundled Postgres keeps its default of 100, enough for three replicas. With more, lower `database.maxConnections` or put PgBouncer in session mode in front.
 - With the provider in the cluster, each replica also runs `islet provider serve kubernetes` as a child process.
 
 ## Air-gapped install

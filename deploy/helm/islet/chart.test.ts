@@ -6,6 +6,7 @@ import { afterAll, describe, expect, it } from "bun:test";
 import { loadBrokerConfig } from "../../../apps/broker/src/config.ts";
 import { parseConfig } from "../../../providers/kubernetes/src/config.ts";
 import { Policy } from "../../../packages/protocol/src/index.ts";
+import { LOCK_CONNECTIONS, PROBE_CONNECTIONS } from "../../../apps/broker/src/broker/db.ts";
 
 /**
  * The control-plane chart, rendered with `helm template`. Needs helm (ISLET_HELM or on PATH) and, for the schema
@@ -255,4 +256,25 @@ withHelm("the islet chart", () => {
       expect(result).toMatch(/Invalid: 0, Errors: 0, Skipped: 0/);
     }
   }, 120_000);
+});
+
+describe("the sizing the docs give", () => {
+  it("matches the chart's defaults and the broker's connection pools", () => {
+    const docs = readFileSync(join(CHART, "../../../docs/operations/kubernetes.md"), "utf8");
+    const sizing = docs.slice(docs.indexOf("## Sizing and availability"), docs.indexOf("## Air-gapped install"));
+    const values = Bun.YAML.parse(readFileSync(join(CHART, "values.yaml"), "utf8")) as Record<string, any>;
+    const { requests, limits } = values.resources;
+    expect(sizing).toContain(`\`cpu: ${requests.cpu}, memory: ${requests.memory}\``);
+    expect(sizing).toContain(`\`memory: ${limits.memory}\``);
+    for (const service of ["postgres", "minio"]) {
+      const r = values[service].bundled.resources;
+      expect(sizing).toContain(`\`${r.requests.cpu}, ${r.requests.memory}\``);
+      expect(sizing).toContain(`\`${r.limits.memory}\``);
+    }
+    expect(sizing).toContain(`default to ${values.postgres.bundled.storage} and ${values.minio.bundled.storage}`);
+    const perReplica = values.database.maxConnections + LOCK_CONNECTIONS + PROBE_CONNECTIONS;
+    expect(sizing).toContain(`at most ${perReplica} Postgres connections`);
+    expect(sizing).toContain(`\`database.maxConnections\` (${values.database.maxConnections}), up to ${LOCK_CONNECTIONS}`);
+    expect(sizing).toContain(`and ${PROBE_CONNECTIONS} for health probes`);
+  });
 });
