@@ -160,6 +160,18 @@ withHelm("the islet chart", () => {
         // Nothing reaches the internet on the broker's own initiative: no exchange-rate fetch.
         expect(config.cost.exchangeRates.source).toBe("fixed");
         expect(one(docs, "Deployment").spec.template.spec.containers[0].image).toBe(`registry.internal/islet/islet/islet@sha256:${"0".repeat(64)}`);
+        // Every image is one airgap import pushed (<registry>/<artifact name>), the bundled services' too when the
+        // example's commented all-in-one block is used, at the digests the release manifest takes from values.yaml.
+        const text = readFileSync(join(CHART, "examples", file), "utf8");
+        const allInOne = Bun.YAML.parse(text.slice(text.indexOf("# postgres:")).replace(/^# ?/gm, "")) as Record<string, any>;
+        const defaults = Bun.YAML.parse(readFileSync(join(CHART, "values.yaml"), "utf8")) as Record<string, any>;
+        for (const service of ["postgres", "minio"]) expect(allInOne[service].bundled.image.split("@")[1]).toBe(defaults[service].bundled.image.split("@")[1]);
+        const inside = rendered({ ...values, ...allInOne, database: {}, kubernetesProvider: { ...values.kubernetesProvider, bundleImage: `${values.kubernetesProvider.bundleImage}@sha256:${"1".repeat(64)}` } });
+        const images = inside.flatMap((d) => [...(d.spec?.template?.spec?.containers ?? []), ...(d.spec?.template?.spec?.initContainers ?? [])].map((c: { image: string }) => c.image));
+        expect(images.length).toBeGreaterThanOrEqual(3);
+        for (const image of images) expect(image).toMatch(/^registry\.internal\/islet\/islet\/(islet|postgres|minio)[:@]/);
+        const kubernetesYaml = Bun.YAML.parse(one(inside, "ConfigMap", "t-islet").data!["kubernetes.yaml"]!) as { bundleImage: string };
+        expect(kubernetesYaml.bundleImage).toBe(`registry.internal/islet/islet/islet-bundle:0.1.0@sha256:${"1".repeat(64)}`);
       }
     }
   });

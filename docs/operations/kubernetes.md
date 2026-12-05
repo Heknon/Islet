@@ -196,13 +196,13 @@ The database and the `islet-keys` Secret are all the state; the pods keep nothin
 
 ## Air-gapped install
 
-Each release carries a manifest, `islet-release.yaml`, listing every artifact by sha256: the control-plane image (multi-platform), this chart as an OCI artifact, the CLI and agent binaries, and the third-party files environments use. On the connected side:
+Each release carries a manifest, `islet-release.yaml`, listing every artifact by sha256: the control-plane image (multi-platform), this chart as an OCI artifact, the environment bundle image the in-cluster provider mounts, the bundled Postgres and MinIO images, the CLI and agent binaries, and the third-party files environments use. On the connected side:
 
 ```sh
 islet airgap mirror islet-release.yaml --out islet-0.1.0.tar
 ```
 
-Carry the tar and a separate copy of the manifest across. Inside, push the image and the chart to your registry through the registry API (no Docker needed), and copy the binaries out:
+Carry the tar and a separate copy of the manifest across. Inside, push the images and the chart to your registry through the registry API (no Docker needed), and copy the binaries out:
 
 ```sh
 ISLET_REGISTRY_USERNAME=islet ISLET_REGISTRY_PASSWORD=… \
@@ -210,14 +210,15 @@ ISLET_REGISTRY_USERNAME=islet ISLET_REGISTRY_PASSWORD=… \
   --manifest islet-release.yaml --out ./islet-files
 ```
 
-Then install the chart from your registry, with the image from there pinned by its digest (the `islet/islet` artifact's `digest` in the manifest):
+Each artifact lands at `<--registry>/<its name>`: `registry.internal/islet/islet/islet`, `…/islet/islet-bundle`, `…/islet/postgres`, `…/islet/minio` and the chart at `…/islet/charts/islet`, each with the digest it had outside. Install the chart from there with the images pinned by the manifest's digests:
 
 ```sh
 helm install islet oci://registry.internal/islet/islet/charts/islet --version 0.1.0 -n islet \
-  -f deploy/helm/islet/examples/air-gap.yaml --set image.digest=sha256:…
+  -f deploy/helm/islet/examples/air-gap.yaml --set image.digest=sha256:… \
+  --set kubernetesProvider.bundleImage=registry.internal/islet/islet/islet-bundle:0.1.0@sha256:…
 ```
 
-`examples/air-gap.yaml` turns the one request the broker makes to the internet on its own, the daily exchange-rate fetch, into fixed rates. [Air-gapped installs](../air-gap.md) covers the rest: the bundle image, npm packages, and verifying a bundle.
+`examples/air-gap.yaml` turns the one request the broker makes to the internet on its own, the daily exchange-rate fetch, into fixed rates. Its commented block points the bundled Postgres and MinIO at your registry, for the [all-in-one install](#all-in-one-install) inside the gap. [Air-gapped installs](../air-gap.md) covers the rest: npm packages, environments on other providers, and verifying a bundle.
 
 ## Terraform
 
@@ -239,7 +240,7 @@ Given `encryption_key` and `gateway_secret`, the module creates the keys Secret,
 
 ## The image
 
-`bun run build:image` builds the control-plane image without Docker: the `islet` binary compiled for linux-x64 and linux-arm64 on the distroless `cc-debian12:nonroot` base (pinned by digest), running as uid 65532 with no shell. The same sources, base and `SOURCE_DATE_EPOCH` give the same digest. It writes an OCI layout and tar to `deploy/image/dist`, which `k3s ctr images import` and `docker load` take; `--push <repository>` uploads it through the registry API. `bun run release:manifest` then writes the release manifest with the image, the chart and the binaries.
+`bun run build:image` builds the control-plane image without Docker: the `islet` binary compiled for linux-x64 and linux-arm64 on the distroless `cc-debian12:nonroot` base (pinned by digest), running as uid 65532 with no shell. The same sources, base and `SOURCE_DATE_EPOCH` give the same digest. It writes an OCI layout and tar to `deploy/image/dist`, which `k3s ctr images import` and `docker load` take; `--push <repository>` uploads it through the registry API. `bun run release:manifest --bundle-image <ref>` then writes the release manifest with the image, the chart, the environment bundle image (pushed beforehand), the bundled services' images and the binaries.
 
 In CI, after the checks:
 
@@ -249,7 +250,10 @@ In CI, after the checks:
   env:
     ISLET_REGISTRY_USERNAME: ${{ github.actor }}
     ISLET_REGISTRY_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
-- run: bun run release:manifest --push
+- run: |
+    bun packages/bundle/src/build.ts --image --tag ghcr.io/heknon/islet-bundle:${{ github.ref_name }}
+    docker push ghcr.io/heknon/islet-bundle:${{ github.ref_name }}
+- run: bun run release:manifest --push --bundle-image ghcr.io/heknon/islet-bundle:${{ github.ref_name }}
 ```
 
 The pod runs with a read-only root file system, all capabilities dropped and the RuntimeDefault seccomp profile; `/tmp` and the data directory are emptyDirs.

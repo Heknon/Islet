@@ -1,8 +1,10 @@
-# An air-gapped install: the image and the chart come from your registry (islet airgap import put them there), the
-# image is pinned by the digest in the release manifest, and nothing is fetched from the internet. Set the digest from
-# islet-release.yaml (the artifact named islet/islet), then:
-#   helm install islet oci://registry.internal/islet/islet/charts/islet --version 0.1.0 -n islet \
-#     -f air-gap.yaml --set image.digest=sha256:<digest>
+# An air-gapped install. Every image comes from your registry, where islet airgap import put each artifact of the
+# release manifest as <--registry>/<artifact name>, here registry.internal/islet/<name>; each is pinned by the digest
+# the manifest gives it, and nothing is fetched from the internet. With the digests of islet/islet and
+# islet/islet-bundle from islet-release.yaml:
+#   helm install islet oci://registry.internal/islet/islet/charts/islet --version 0.1.0 -n islet -f air-gap.yaml \
+#     --set image.digest=sha256:<islet/islet> \
+#     --set kubernetesProvider.bundleImage=registry.internal/islet/islet/islet-bundle:0.1.0@sha256:<islet/islet-bundle>
 publicUrl: https://islet.corp.internal
 gatewayUrl: wss://gw.corp.internal
 
@@ -35,9 +37,21 @@ exchangeRates:
   asOf: "2026-11-28"
   perUsd: { EUR: 0.94, GBP: 0.79 }
 
-# The in-cluster Kubernetes provider, with the environment bundle image from the same registry.
+# The in-cluster Kubernetes provider, with the environment bundle image from the same registry (its digest is set
+# on the command line above).
 kubernetesProvider:
   enabled: true
-  bundleImage: registry.internal/islet/islet-bundle:0.1.0
+  bundleImage: registry.internal/islet/islet/islet-bundle:0.1.0
   brokerEgress:
     - { cidr: 10.42.0.0/16, ports: [8080, 8081] }
+
+# For an all-in-one install inside the gap (examples/all-in-one.yaml), the bundled services' images come from the
+# same registry, at the digests the manifest gives islet/postgres and islet/minio (the same as the chart's defaults):
+# postgres:
+#   bundled:
+#     enabled: true
+#     image: registry.internal/islet/islet/postgres:16.6@sha256:557fea37a744d5f4c8faab304b0a90858b53ab119735a88c131fd19dab802f36
+# minio:
+#   bundled:
+#     enabled: true
+#     image: registry.internal/islet/islet/minio:2024.11.7@sha256:81cd091fb9f14b2e9e9bfa6dbc2bf2d46fdd5eafa6c5e7c9213baf4256ff13d6

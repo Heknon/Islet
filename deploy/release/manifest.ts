@@ -4,8 +4,8 @@ import { existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSy
 import { join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { gzipSync } from "node:zlib";
-import { parseManifest, type ReleaseArtifact } from "../../apps/cli/src/supply/manifest.ts";
-import { children, contentAt, pushArtifact, registryCredentials, splitRepository, walkGraph, type Content } from "../../apps/cli/src/supply/oci.ts";
+import { parseImageRef, parseManifest, type ReleaseArtifact } from "../../apps/cli/src/supply/manifest.ts";
+import { children, contentAt, pushArtifact, Registry, registryCredentials, splitRepository, walkGraph, type Content, type TransferOptions } from "../../apps/cli/src/supply/oci.ts";
 import { ISLET_VERSION } from "../../packages/telemetry/src/tracing.ts";
 import { tarArchive, type TarEntry } from "../image/build.ts";
 
@@ -13,7 +13,8 @@ import { tarArchive, type TarEntry } from "../image/build.ts";
  * Islet's own artifacts in the release manifest, so `islet airgap mirror` carries the control plane across an air gap
  * with the third-party artifacts already listed (docs/air-gap.md):
  *
- *   bun run release:manifest [--registry ghcr.io/heknon] [--files-base <url>] [--push] [--plain-http]
+ *   bun run release:manifest --bundle-image ghcr.io/heknon/islet-bundle:<version> [--registry ghcr.io/heknon]
+ *     [--files-base <url>] [--push] [--plain-http]
  *
  * - the control-plane image: the multi-platform index `bun run build:image` wrote (deploy/image/dist), as
  *   <registry>/islet:<version>@<digest>;
@@ -21,7 +22,11 @@ import { tarArchive, type TarEntry } from "../image/build.ts";
  *   order so the same sources give the same digest, as <registry>/charts/islet:<version>@<digest>. Its dependency
  *   islet-kubernetes is inside it, as Helm's own `helm package` would put it;
  * - the CLI and agent binaries (`islet-linux-x64`, …; one binary is both), from --binaries (default: the ones the
- *   image build compiled), as files under --files-base.
+ *   image build compiled), as files under --files-base;
+ * - the environment bundle image the in-cluster provider mounts, --bundle-image, pushed beforehand, at the digest
+ *   its registry has;
+ * - the bundled Postgres and MinIO images, as the chart's values.yaml pins them, so an all-in-one install
+ *   (examples/all-in-one.yaml) works inside an air gap too.
  *
  * It writes <out>/islet-release.yaml (the --base manifest's artifacts, then these), <out>/islet-<version>.tgz (the
  * chart) and <out>/chart-oci/ (the chart's manifest and blobs). --push uploads the image and the chart to --registry
@@ -144,6 +149,35 @@ export function layoutArtifact(dir: string): Artifact {
   return { top: { bytes: topBytes, mediaType: top.mediaType }, digest: top.digest, parts };
 }
 
+/**
+ * The images the chart's bundled services run, from its values.yaml (postgres.bundled.image, minio.bundled.image),
+ * each pinned there by digest: an all-in-one install inside an air gap pulls them from the registry there.
+ */
+export function chartServiceImages(chartDir: string): ReleaseArtifact[] {
+  const values = Bun.YAML.parse(readFileSync(join(chartDir, "values.yaml"), "utf8")) as Record<string, { bundled?: { image?: string } }>;
+  return (["postgres", "minio"] as const).map((service) => {
+    const ref = values[service]?.bundled?.image ?? "";
+    const { digest, tag } = parseImageRef(ref);
+    if (!digest || !tag) throw new Error(`${service}.bundled.image in ${join(chartDir, "values.yaml")} must be <repository>:<tag>@sha256:<digest>, not ${JSON.stringify(ref)}`);
+    return { name: `islet/${service}`, kind: "image", ref, digest };
+  });
+}
+
+/**
+ * The environment bundle image, pushed beforehand (`bun packages/bundle/src/build.ts --image --tag …`, then docker
+ * push): `ref` as given, pinned to the digest the registry has for it now.
+ */
+export async function bundleImageArtifact(ref: string, transfer: TransferOptions): Promise<ReleaseArtifact> {
+  const parsed = parseImageRef(ref);
+  if (!parsed.tag) throw new Error(`--bundle-image ${ref}: give it a version tag, e.g. ghcr.io/heknon/islet-bundle:0.1.0`);
+  const { host, repo } = splitRepository(parsed.repository);
+  const auth = transfer.auth?.(host);
+  const registry = new Registry(host, { ...(transfer.plainHttp ? { plainHttp: true } : {}), ...(auth ? { credentials: auth } : {}) });
+  const digest = `sha256:${sha256((await registry.getManifest(repo, parsed.digest ?? parsed.tag)).bytes)}`;
+  if (parsed.digest && parsed.digest !== digest) throw new Error(`--bundle-image ${ref}: the registry has ${digest}`);
+  return { name: "islet/islet-bundle", kind: "image", ref: `${parsed.repository}:${parsed.tag}@${digest}`, digest };
+}
+
 async function main(): Promise<void> {
   const { values } = parseArgs({
     args: process.argv.slice(2),
@@ -154,12 +188,14 @@ async function main(): Promise<void> {
       image: { type: "string" },
       binaries: { type: "string" },
       chart: { type: "string" },
+      "bundle-image": { type: "string" },
       base: { type: "string" },
       out: { type: "string" },
       push: { type: "boolean" },
       "plain-http": { type: "boolean" },
     },
   });
+  if (!values["bundle-image"]) throw new Error("missing --bundle-image <repository>:<version>: build and push the environment bundle image first (bun packages/bundle/src/build.ts --image --tag <ref>, docker push <ref>)");
   const version = values.version ?? ISLET_VERSION;
   const registry = (values.registry ?? "ghcr.io/heknon").replace(/\/$/, "");
   const filesBase = (values["files-base"] ?? `https://github.com/heknon/islet/releases/download/v${version}`).replace(/\/$/, "");
@@ -178,9 +214,14 @@ async function main(): Promise<void> {
   mkdirSync(join(out, "chart-oci"), { recursive: true });
   for (const p of [...helm.parts, { descriptor: { digest: helm.digest }, bytes: helm.top.bytes }]) writeFileSync(join(out, "chart-oci", p.descriptor.digest.slice(7)), p.bytes);
 
+  const plainHttp = values["plain-http"] ?? false;
+  const { host } = splitRepository(`${registry}/islet`);
+  const auth = (h: string) => registryCredentials(h, process.env, host);
   const own: ReleaseArtifact[] = [
     { name: "islet/islet", kind: "image", ref: `${registry}/islet:${version}@${image.digest}`, digest: image.digest },
     { name: "islet/charts/islet", kind: "oci-artifact", ref: `${registry}/charts/islet:${version}@${helm.digest}`, digest: helm.digest },
+    await bundleImageArtifact(values["bundle-image"], { plainHttp, auth }),
+    ...chartServiceImages(chartDir),
   ];
   const binaries = existsSync(binDir) ? readdirSync(binDir).filter((n) => /^islet-(linux|darwin|windows)-(x64|arm64)(\.exe)?$/.test(n)).sort() : [];
   if (!binaries.length) throw new Error(`no islet-<os>-<arch> binaries in ${binDir}: run bun run build:image, or bun apps/cli/src/build.ts --out <dir> and pass --binaries <dir>`);
@@ -194,9 +235,6 @@ async function main(): Promise<void> {
   writeFileSync(join(out, "islet-release.yaml"), text);
 
   if (values.push) {
-    const plainHttp = values["plain-http"] ?? false;
-    const { host } = splitRepository(`${registry}/islet`);
-    const auth = (h: string) => registryCredentials(h, process.env, host);
     await pushArtifact(`${registry}/islet`, version, image, { plainHttp, auth });
     await pushArtifact(`${registry}/charts/islet`, version, helm, { plainHttp, auth });
     process.stderr.write(`pushed ${registry}/islet:${version} and ${registry}/charts/islet:${version}\n`);

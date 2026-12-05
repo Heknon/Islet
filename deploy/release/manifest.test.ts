@@ -6,7 +6,7 @@ import { join, resolve } from "node:path";
 import { gunzipSync } from "node:zlib";
 import { afterAll, describe, expect, it } from "bun:test";
 import { parseManifest } from "../../apps/cli/src/supply/manifest.ts";
-import { chartArtifact, HELM, layoutArtifact, packChart } from "./manifest.ts";
+import { chartArtifact, chartServiceImages, HELM, layoutArtifact, packChart } from "./manifest.ts";
 
 const CHART = resolve(import.meta.dir, "../helm/islet");
 const TMP = mkdtempSync(join(tmpdir(), "islet-release-test-"));
@@ -69,7 +69,7 @@ describe("the release manifest's own artifacts", () => {
     expect(() => layoutArtifact(dir)).toThrow();
   });
 
-  it("writes a manifest airgap mirror accepts, with the chart Helm can render", () => {
+  it("writes a manifest airgap mirror accepts, with the chart Helm can render", async () => {
     const out = mkdtempSync(join(TMP, "islet-release-"));
     const image = mkdtempSync(join(TMP, "islet-image-"));
     // The smallest image layout, and two stand-in binaries.
@@ -83,23 +83,47 @@ describe("the release manifest's own artifacts", () => {
     writeFileSync(join(image, "bin", "islet-linux-x64"), "x64");
     writeFileSync(join(image, "bin", "islet-linux-arm64"), "arm64");
     writeFileSync(join(image, "bin", "islet"), "not listed");
-    const run = spawnSync(process.execPath, [join(import.meta.dir, "manifest.ts"), "--version", "9.9.9", "--image", image, "--out", out, "--registry", "registry.example.com/islet", "--files-base", "https://downloads.example.com/9.9.9"], { encoding: "utf8" });
-    expect(run.stderr).not.toContain("error");
-    expect(run.status).toBe(0);
+    // The bundle image, in a registry that has it under its tag.
+    const bundle = new TextEncoder().encode(JSON.stringify({ schemaVersion: 2, mediaType: "application/vnd.oci.image.manifest.v1+json", config: { mediaType: "application/vnd.oci.image.config.v1+json", digest: sha(config), size: 2 }, layers: [] }) + " ");
+    const registry = Bun.serve({ port: 0, hostname: "127.0.0.1", fetch: (req) => (new URL(req.url).pathname === "/v2/heknon/islet-bundle/manifests/9.9.9" ? new Response(bundle, { headers: { "content-type": "application/vnd.oci.image.manifest.v1+json" } }) : new Response(null, { status: 404 })) });
+    const port = registry.port;
+    const run = Bun.spawn([process.execPath, join(import.meta.dir, "manifest.ts"), "--version", "9.9.9", "--image", image, "--out", out, "--registry", "registry.example.com/islet", "--files-base", "https://downloads.example.com/9.9.9", "--bundle-image", `127.0.0.1:${port}/heknon/islet-bundle:9.9.9`], { stderr: "pipe", stdout: "pipe" });
+    const [status, stderr] = await Promise.all([run.exited, new Response(run.stderr).text()]);
+    registry.stop(true);
+    expect(stderr).not.toContain("error");
+    expect(status).toBe(0);
     const release = parseManifest(readFileSync(join(out, "islet-release.yaml"), "utf8"));
     expect(release.version).toBe("9.9.9");
-    const own = release.artifacts.slice(0, 4);
+    const own = release.artifacts.slice(0, 7);
     expect(own.map((a) => [a.name, a.kind])).toEqual([
       ["islet/islet", "image"],
       ["islet/charts/islet", "oci-artifact"],
+      ["islet/islet-bundle", "image"],
+      ["islet/postgres", "image"],
+      ["islet/minio", "image"],
       ["islet-linux-arm64", "file"],
       ["islet-linux-x64", "file"],
     ]);
+    // The bundle image at the digest its registry has; the bundled services as the chart pins them.
+    expect(own[2]).toMatchObject({ ref: `127.0.0.1:${port}/heknon/islet-bundle:9.9.9@${sha(bundle)}`, digest: sha(bundle) });
+    const values = Bun.YAML.parse(readFileSync(join(CHART, "values.yaml"), "utf8")) as { postgres: { bundled: { image: string } }; minio: { bundled: { image: string } } };
+    expect(own[3]!.ref).toBe(values.postgres.bundled.image);
+    expect(own[4]!.ref).toBe(values.minio.bundled.image);
+    for (const a of own.slice(2, 5)) expect(a.ref.endsWith(`@${a.digest}`)).toBe(true);
     expect(own[0]!.ref).toBe(`registry.example.com/islet/islet:9.9.9@${sha(manifest)}`);
-    expect(own[3]).toMatchObject({ ref: "https://downloads.example.com/9.9.9/islet-linux-x64", digest: sha(new TextEncoder().encode("x64")) });
+    expect(own[6]).toMatchObject({ ref: "https://downloads.example.com/9.9.9/islet-linux-x64", digest: sha(new TextEncoder().encode("x64")) });
     // The third-party artifacts from examples/release/islet-release.yaml follow.
     expect(release.artifacts.some((a) => a.name.startsWith("gh_"))).toBe(true);
     const tgz = new Uint8Array(readFileSync(join(out, "islet-9.9.9.tgz")));
     expect(own[1]!.digest).toBe(chartArtifact(tgz, { apiVersion: "v2", name: "islet", version: "9.9.9", appVersion: "9.9.9" }).digest);
+  });
+
+  it("refuses a bundled service image without a digest, and a release without the bundle image", () => {
+    const chart = mkdtempSync(join(TMP, "islet-chart-"));
+    writeFileSync(join(chart, "values.yaml"), "postgres: { bundled: { image: postgres:16.6 } }\nminio: { bundled: { image: minio:1@sha256:00 } }\n");
+    expect(() => chartServiceImages(chart)).toThrow("postgres.bundled.image");
+    const run = spawnSync(process.execPath, [join(import.meta.dir, "manifest.ts"), "--out", mkdtempSync(join(TMP, "out-"))], { encoding: "utf8" });
+    expect(run.status).not.toBe(0);
+    expect(run.stderr).toContain("missing --bundle-image");
   });
 });

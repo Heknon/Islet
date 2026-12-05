@@ -6,7 +6,7 @@ Getting Islet in is a two-step transfer: on a connected machine you fetch and ve
 
 ## The release manifest
 
-A release manifest lists every artifact a release needs, each pinned by SHA-256 digest: images, OCI artifacts, npm packages and plain files. Each release's manifest starts with Islet's own artifacts: the control-plane image (amd64 and arm64), the Helm chart as an OCI artifact, and the `islet` CLI and agent binaries. The third-party files environments use follow, as listed in `examples/release/islet-release.yaml`:
+A release manifest lists every artifact a release needs, each pinned by SHA-256 digest: images, OCI artifacts, npm packages and plain files. Each release's manifest starts with Islet's own artifacts: the control-plane image (amd64 and arm64), the Helm chart as an OCI artifact, the environment bundle image, the images of the chart's bundled Postgres and MinIO, and the `islet` CLI and agent binaries. The third-party files environments use follow, as listed in `examples/release/islet-release.yaml`:
 
 ```yaml
 apiVersion: islet/1
@@ -31,7 +31,7 @@ artifacts:
     digest: sha256:79e7ab5db738c48777b696e374f8b428f0647debfb424f44d2f426370407fe2f
 ```
 
-`bun run release:manifest` writes it from a build (`deploy/release/manifest.ts`): the image from `bun run build:image`, the chart packed so the same sources give the same digest, and the binaries' digests. The digests above are from one such build; take them from the manifest of the release you install.
+`bun run release:manifest --bundle-image <ref>` writes it from a build (`deploy/release/manifest.ts`): the image from `bun run build:image`, the chart packed so the same sources give the same digest, the bundle image at the digest its registry has, the Postgres and MinIO images as the chart's `values.yaml` pins them, and the binaries' digests. The digests above are from one such build; take them from the manifest of the release you install.
 
 Carry a copy of the manifest across separately, by a channel you trust, so the inside can check the bundle against it and not only against the manifest inside the bundle.
 
