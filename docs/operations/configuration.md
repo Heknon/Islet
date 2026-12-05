@@ -34,7 +34,7 @@ database:
   url: postgres://islet@db.acme.internal:5432/islet
 ```
 
-Postgres holds all of the broker's state. Secrets at rest (credentials, cluster logins, provider tokens and the gateway's signing key) are encrypted with AES-256-GCM under the encryption key. Generate one and set it in the broker's environment, never in a file next to the config:
+Postgres holds all of the broker's state. A starting broker that cannot reach it yet tries again, after 0.5, 1, 2, 4 and then every 8 seconds, for up to `database.connectWaitSeconds` (60; 0 fails at once); a wrong password or a missing database fails at once. Secrets at rest (credentials, cluster logins, provider tokens and the gateway's signing key) are encrypted with AES-256-GCM under the encryption key. Generate one and set it in the broker's environment, never in a file next to the config:
 
 ```sh
 openssl rand -base64 32

@@ -1,6 +1,6 @@
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { createServer, type Server } from "node:net";
+import { connect, createServer, type Server } from "node:net";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, describe, expect, it } from "bun:test";
@@ -39,7 +39,7 @@ afterAll(() => {
   rmSync(dir, { recursive: true, force: true });
 });
 
-async function start(ports: { api: number; gateway: number; metrics: number }): Promise<{ child: ChildProcess; exited: Promise<number | null>; log: () => string }> {
+async function start(ports: { api: number; gateway: number; metrics: number }, databaseUrl = url): Promise<{ child: ChildProcess; exited: Promise<number | null>; log: () => string }> {
   const config = join(dir, `broker-${ports.api}.yaml`);
   writeFileSync(
     config,
@@ -58,7 +58,7 @@ async function start(ports: { api: number; gateway: number; metrics: number }): 
   );
   let out = "";
   const child = spawn(process.execPath, [CLI, "server", "start", "--config", config], {
-    env: { ...process.env, ISLET_DATABASE_URL: url, ISLET_ENCRYPTION_KEY: ENCRYPTION_KEY, ISLET_GATEWAY_SECRET: GATEWAY_SECRET, OTEL_EXPORTER_OTLP_ENDPOINT: "" },
+    env: { ...process.env, ISLET_DATABASE_URL: databaseUrl, ISLET_ENCRYPTION_KEY: ENCRYPTION_KEY, ISLET_GATEWAY_SECRET: GATEWAY_SECRET, OTEL_EXPORTER_OTLP_ENDPOINT: "" },
     stdio: ["ignore", "pipe", "pipe"],
   });
   child.stdout!.on("data", (b: Buffer) => (out += b));
@@ -89,6 +89,39 @@ describe.skipIf(!dockerOk)("islet server start with a gateway and metrics in one
       expect(await within(server.exited, 15_000)).toBe(0);
     } finally {
       server.child.kill("SIGKILL");
+    }
+  }, 120_000);
+
+  it("waits for a Postgres that starts after it, instead of exiting", async () => {
+    // Nothing listens on the database port for the first 4 seconds (connections are refused); then a proxy to the
+    // real Postgres does.
+    const ports = { api: await freePort(), gateway: await freePort(), metrics: await freePort() };
+    const real = new URL(url);
+    const late = new URL(url);
+    late.host = `127.0.0.1:${await freePort()}`;
+    const server = await start(ports, late.toString());
+    let proxy: Server | undefined;
+    try {
+      await Bun.sleep(4000);
+      expect(server.child.exitCode, server.log()).toBe(null);
+      proxy = createServer((socket) => {
+        const upstream = connect(Number(real.port), real.hostname);
+        socket.pipe(upstream).pipe(socket);
+        socket.on("error", () => upstream.destroy());
+        upstream.on("error", () => socket.destroy());
+      }).listen(Number(late.port), "127.0.0.1");
+      let ready: Response | undefined;
+      for (let i = 0; i < 60 && !ready?.ok; i++) {
+        ready = await fetch(`http://127.0.0.1:${ports.api}/readyz`).catch(() => undefined);
+        if (!ready?.ok) await Bun.sleep(500);
+      }
+      expect(ready?.status, server.log()).toBe(200);
+      expect(server.log()).toContain("Postgres is not reachable yet");
+      server.child.kill("SIGTERM");
+      expect(await within(server.exited, 15_000)).toBe(0);
+    } finally {
+      server.child.kill("SIGKILL");
+      proxy?.close();
     }
   }, 120_000);
 

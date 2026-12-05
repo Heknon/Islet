@@ -186,7 +186,7 @@ Read the release notes first, back up the database, then upgrade. [Upgrades](upg
 
 ## Backups
 
-The database and the `islet-keys` Secret are all the state; the pods keep nothing. [Backups](backups.md) says how to back up Postgres and why the encryption key is kept apart. The bundled Postgres and MinIO have no backups. On a first install the control-plane pods restart once or twice until it accepts connections; the broker exits when it cannot reach Postgres at startup, and Kubernetes starts it again.
+The database and the `islet-keys` Secret are all the state; the pods keep nothing. [Backups](backups.md) says how to back up Postgres and why the encryption key is kept apart. The bundled Postgres and MinIO have no backups. On a first install the control-plane pods wait for the bundled Postgres to accept connections, for up to `database.connectWaitSeconds` (60, set with `config`), before they exit and Kubernetes starts them again.
 
 ## Sizing and availability
 

@@ -188,6 +188,35 @@ async function pooledProbe<R extends Row>(pool: pg.Pool, text: string): Promise<
   }
 }
 
+/** Errors that mean Postgres is not reachable or not accepting connections yet, rather than refusing this broker. */
+const NOT_YET = new Set(["ECONNREFUSED", "ECONNRESET", "ENOTFOUND", "EAI_AGAIN", "ETIMEDOUT", "EHOSTUNREACH", "ENETUNREACH", "57P03", "57P01", "53300"]);
+export const notReachableYet = (error: unknown): boolean => {
+  const { code, message } = error as { code?: unknown; message?: unknown };
+  if (typeof code === "string" && NOT_YET.has(code)) return true;
+  return typeof message === "string" && /Connection terminated|timeout expired|connect ECONNREFUSED/i.test(message);
+};
+
+/**
+ * Wait for Postgres to answer at startup, trying again after 0.5 s, 1 s, 2 s and so on up to 8 s between tries, for at
+ * most `waitMs` in all: a pod started before its database (a first install, a node coming back) waits instead of
+ * exiting and being restarted. Anything else (a wrong password, a missing database) fails at once.
+ */
+export async function waitForDatabase(db: Db, waitMs: number, onRetry: (error: unknown, delayMs: number) => void = () => {}, sleep = (ms: number) => Bun.sleep(ms)): Promise<void> {
+  const deadline = Date.now() + waitMs;
+  for (let delay = 500; ; delay = Math.min(delay * 2, 8000)) {
+    try {
+      await db.query("select 1");
+      return;
+    } catch (error) {
+      const left = deadline - Date.now();
+      if (!notReachableYet(error) || left <= 0) throw error;
+      const wait = Math.min(delay, left);
+      onRetry(error, wait);
+      await sleep(wait);
+    }
+  }
+}
+
 /**
  * A failed query as its span says it: the SQLSTATE and the constraint, never Postgres's message, whose
  * details carry the row's values (`Key (owner, name)=(ada, thesis)`).

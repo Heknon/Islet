@@ -448,7 +448,8 @@ export const BrokerConfig = z.strictObject({
    * Postgres. ISLET_DATABASE_URL takes precedence. `pooler: transaction` when the URL goes through a pooler in
    * transaction mode (PgBouncer, Neon's pooled URL): no startup parameters and no session locks (db.ts).
    * `maxConnections` bounds the API's pool (default 10). `migrate: false` applies no migrations at start and refuses
-   * a schema older than this code (functions, whose migrations run before each deploy).
+   * a schema older than this code (functions, whose migrations run before each deploy). `connectWaitSeconds`: how
+   * long a starting broker keeps trying a Postgres it cannot reach yet (default 60; 0 fails at once).
    */
   database: z
     .strictObject({
@@ -456,6 +457,7 @@ export const BrokerConfig = z.strictObject({
       pooler: z.enum(["direct", "transaction"]).optional(),
       maxConnections: z.number().int().min(1).max(100).optional(),
       migrate: z.boolean().optional(),
+      connectWaitSeconds: z.number().int().min(0).max(3600).optional(),
     })
     .default({}),
   /** AES-256-GCM key for secrets at rest. ISLET_ENCRYPTION_KEY takes precedence; without either, `dataDir/credentials.key`. */
